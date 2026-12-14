@@ -2059,6 +2059,65 @@ def resolve_feature_method(ws: SmaliWorkspace, feat_key: str):
         c = ws.find_common_call_near_anchor('"get CvLens version from tag: "', "()I", window=1200)
         return c[0] if c else None
 
+    if feat_key == "front_mfnr":
+        for p in ws.find_files_containing("const v2, 0x9003"):
+            if "Camera2Module" not in p.name:
+                continue
+            ftxt = ws.read(p)
+            m = re.search(
+                r"const v\d+, 0x9003[\s\S]{0,120}?"
+                + re.escape(ws.common_obf)
+                + r"->(\w+\(\)Z)",
+                ftxt,
+            )
+            if m:
+                return m.group(1)
+        return None
+
+    if feat_key == "quickshot_zsl":
+        c = ws.find_common_call_near_anchor('"isQuickShotMultiFrameToZsl: isMfnrAlogUpQuickShotEnabled false"', "()Z", file_hint="Camera2Module", window=600, nezha_only=False)
+        return c[0] if c else None
+
+    if feat_key == "quickshot_support_lenses":
+        wtxt = ws.read(ws.wrapper_path)
+        m = re.search(
+            r"const-wide/16 v\d+, 0x6[\s\S]{0,400}"
+            + re.escape(ws.common_obf)
+            + r"->(\w+\(\)Ljava/lang/String;)[\s\S]{0,250}"
+            + re.escape(ws.common_obf)
+            + r"->(\w+\(\)Ljava/lang/String;)",
+            wtxt,
+        )
+        return m.group(2) if m else None
+
+    if feat_key == "uw_ldc_support":
+        for p in ws.find_files_containing('"pref_camera_ultra_wide_ldc_key"'):
+            ftxt = ws.read(p)
+            m = re.search(
+                r"Lcom/android/camera/fragment/settings/g;->b:Z[\s\S]{0,250}?"
+                + re.escape(ws.common_obf)
+                + r"->(\w+\(\)Z)",
+                ftxt,
+            )
+            if m:
+                return m.group(1)
+        return None
+
+    if feat_key == "supernight_fast_save":
+        for p in ws.find_files_containing("setEnabledPreviewThumbnail"):
+            if "NightModule" not in p.name:
+                continue
+            ftxt = ws.read(p)
+            m = re.search(
+                r"Lv2/T;->T\(\)Z[\s\S]{0,250}?"
+                + re.escape(ws.common_obf)
+                + r"->(\w+\(\)Z)",
+                ftxt,
+            )
+            if m:
+                return m.group(1)
+        return None
+
     return None
 
 
@@ -2067,6 +2126,9 @@ def make_smali_method_body(method_sig: str, ftype: str, value) -> str:
     if ftype == "bool":
         v = "0x1" if value else "0x0"
         return f"{header}    .locals 0\n\n    const/4 p0, {v}\n\n    return p0\n.end method\n"
+    if ftype == "string":
+        escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+        return f'{header}    .locals 0\n\n    const-string p0, "{escaped}"\n\n    return-object p0\n.end method\n'
     if ftype == "int":
         iv = int(value)
         if -8 <= iv <= 7:
@@ -2301,9 +2363,327 @@ def rebalance_dex_overflow(ws: SmaliWorkspace, limit: int = 62000) -> list[str]:
     return notes
 
 
+def patch_compat_disable_telemetry_and_push(ws: SmaliWorkspace):
+    """
+    Disable Xiaomi background push (:pushservice, ~180MB RSS), SettingUploadJobService,
+    and DfsReporter (/dev/miev telemetry) with zero impact on camera/Leica features.
+    """
+    notes = []
+
+    # 1. Remove telemetry & Xiaomi push components from AndroidManifest.xml so
+    #    MiPush SDK cannot dynamically re-enable them via setComponentEnabledSetting().
+    manifest = ws.root / "AndroidManifest.xml"
+    if not manifest.is_file():
+        return False, "AndroidManifest.xml not found"
+    mtxt = manifest.read_text(encoding="utf-8")
+    removed_components = (
+        "com.xiaomi.push.service.XMPushService",
+        "com.xiaomi.push.service.XMJobService",
+        "com.xiaomi.mipush.sdk.PushMessageHandler",
+        "com.xiaomi.mipush.sdk.MessageHandleService",
+        "com.xiaomi.push.service.UploadLogSDKService",
+        "com.xiaomi.push.service.receivers.PingReceiver",
+        "com.android.camera.statistic.SettingUploadJobService",
+    )
+    changed_manifest = 0
+    for comp in removed_components:
+        # Match either self-closing <service .../> or block <service ...>...</service>
+        elem_pat = re.compile(
+            r'[ \t]*<(service|receiver)\b[^>]*android:name="'
+            + re.escape(comp)
+            + r'"(?:[^>]*/>|[^>]*>[\s\S]*?</\1>)[ \t]*\n?'
+        )
+        mtxt, n = elem_pat.subn("", mtxt)
+        changed_manifest += n
+    if changed_manifest:
+        manifest.write_text(mtxt, encoding="utf-8")
+    notes.append(f"manifest_removed={changed_manifest}")
+
+    # 2. No-op DfsReporter dispatch method (prevents dfsreporter thread & /dev/miev writes)
+    hits = ws.find_files_containing('"DfsReporter"', '"dfs record not enable in this device"')
+    dfs_patched = False
+    for p in hits:
+        txt = ws.read(p)
+        pat = re.compile(
+            r'(\.method [^\n]+\n)[\s\S]*?"dfs record not enable in this device"[\s\S]*?\.end method'
+        )
+        m = pat.search(txt)
+        if m:
+            replacement = f"{m.group(1)}    .locals 0\n\n    return-void\n.end method"
+            ws.write(p, txt[: m.start()] + replacement + txt[m.end() :])
+            notes.append(f"dfs_noop={p.relative_to(ws.root)}")
+            dfs_patched = True
+            break
+    if not dfs_patched:
+        notes.append("dfs_noop=already_patched_or_absent")
+
+    return True, ", ".join(notes)
+
+
+def patch_compat_enable_front_pro_mode(ws: SmaliWorkspace):
+    """
+    Allow Front Camera (cameraId=1) in Pro Photo (0xa7) and Pro Video (0xb4),
+    and add the Rear/Front Camera Flip button (0xc1) to both ProModeUI and ProVideoModuleUI.
+    """
+    notes = []
+
+    # 1. DataItemGlobal.C(I)I: allow 0xa7 and 0xb4 to read "pref_camera_id_key"
+    dg_hits = ws.find_files_containing('"pref_camera_id_key"', ":pswitch_data_0")
+    dg_ok = False
+    for p in dg_hits:
+        txt = ws.read(p)
+        m_meth = re.search(
+            r'(\.method [^\n]*\bC\(I\)I\n[\s\S]*?\.end method)',
+            txt,
+        )
+        if not m_meth:
+            continue
+        m_body = m_meth.group(1)
+        changed = False
+        # Remove 0xb4 -> :cond_7 force-rear branch
+        b4_pat = re.compile(r'\n[ \t]*const/16 v\d+, 0xb4\s+if-eq p1, v\d+, :cond_\w+\n?')
+        if b4_pat.search(m_body):
+            m_body = b4_pat.sub("\n", m_body, count=1)
+            changed = True
+        # Find the :cond_X label right before :goto_0 -> invoke-static {v1}, String.valueOf
+        m_cond = re.search(
+            r'(:cond_\w+)\s+:goto_0\s+invoke-static \{v\d+\}, Ljava/lang/String;->valueOf\(I\)Ljava/lang/String;',
+            m_body,
+        )
+        if m_cond:
+            cond_lbl = m_cond.group(1)
+            ps_pat = re.compile(
+                r'(:pswitch_data_0\s+\.packed-switch 0xa6\s+:\w+\s+)(:\w+)(\s+:\w+\s+:\w+\s+\.end packed-switch)'
+            )
+            m_ps = ps_pat.search(m_body)
+            if m_ps:
+                if m_ps.group(2) != cond_lbl:
+                    m_body = m_body[: m_ps.start(2)] + cond_lbl + m_body[m_ps.end(2) :]
+                    changed = True
+                dg_ok = True
+        if changed:
+            ws.write(p, txt[: m_meth.start(1)] + m_body + txt[m_meth.end(1) :])
+        if dg_ok:
+            notes.append(f"DataItemGlobal={p.relative_to(ws.root)}({'patched' if changed else 'already'})")
+            break
+    if not dg_ok:
+        return False, "Failed to patch DataItemGlobal.C(I)I for 0xa7/0xb4"
+
+    # 2. ProModuleUI (0xa7): replace 0xd2 (NONE) with 0xc1 (Camera Flip) in e()LA4/g;
+    pro_hits = ws.find_files_containing("LA4/B1$a;", "LA4/x$a;", "0xa7")
+    pro_ok = False
+    for p in pro_hits:
+        txt = ws.read(p)
+        if "const/16 p0, 0xa7" not in txt:
+            continue
+        m_meth = re.search(r'(\.method public final e\(\)LA4/g;[\s\S]*?\.end method)', txt)
+        if not m_meth:
+            continue
+        m_body = m_meth.group(1)
+        if "const/16 v4, 0xd2" in m_body:
+            m_body = m_body.replace("const/16 v4, 0xd2", "const/16 v4, 0xc1", 1)
+            ws.write(p, txt[: m_meth.start(1)] + m_body + txt[m_meth.end(1) :])
+            notes.append(f"ProModuleUI={p.relative_to(ws.root)}(patched)")
+            pro_ok = True
+            break
+        elif "const/16 v4, 0xc1" in m_body:
+            notes.append(f"ProModuleUI={p.relative_to(ws.root)}(already)")
+            pro_ok = True
+            break
+    if not pro_ok:
+        return False, "Failed to patch ProModuleUI.e() for 0xc1"
+
+    # 3. ProVideoModuleUI (0xb4): add LA4/x$a (0xc1 Camera Flip) to e()LA4/g;
+    pv_hits = ws.find_files_containing("LA4/B1$a;", "->w2()Z", "0xb4")
+    pv_ok = False
+    for p in pv_hits:
+        txt = ws.read(p)
+        if "const/16 p0, 0xb4" not in txt:
+            continue
+        m_meth = re.search(r'(\.method public e\(\)LA4/g;[\s\S]*?\.end method)', txt)
+        if not m_meth:
+            continue
+        m_body = m_meth.group(1)
+        if "LA4/x$a;" in m_body:
+            notes.append(f"ProVideoModuleUI={p.relative_to(ws.root)}(already)")
+            pv_ok = True
+            break
+        old_block = (
+            "    .locals 5\n"
+        )
+        old_tail = (
+            "    invoke-virtual {v2}, LA4/B1$a;->a()LA4/B1;\n\n"
+            "    move-result-object v2\n\n"
+            "    const/4 v3, 0x3\n\n"
+            "    new-array v3, v3, [LA4/b;\n\n"
+            "    const/4 v4, 0x0\n\n"
+            "    aput-object v0, v3, v4\n\n"
+            "    const/4 v0, 0x1\n\n"
+            "    aput-object v1, v3, v0\n\n"
+            "    const/4 v0, 0x2\n\n"
+            "    aput-object v2, v3, v0\n\n"
+            "    invoke-direct {p0, v3}, LA4/g;-><init>([LA4/b;)V"
+        )
+        new_tail = (
+            "    invoke-virtual {v2}, LA4/B1$a;->a()LA4/B1;\n\n"
+            "    move-result-object v2\n\n"
+            "    new-instance v3, LA4/x$a;\n\n"
+            "    invoke-direct {v3}, LA4/x$a;-><init>()V\n\n"
+            "    const/16 v4, 0xc1\n\n"
+            "    iput v4, v3, LA4/b$b;->b:I\n\n"
+            "    const/4 v4, 0x1\n\n"
+            "    iput-boolean v4, v3, LA4/b$b;->c:Z\n\n"
+            "    invoke-virtual {v3}, LA4/x$a;->a()LA4/x;\n\n"
+            "    move-result-object v3\n\n"
+            "    const/4 v4, 0x4\n\n"
+            "    new-array v4, v4, [LA4/b;\n\n"
+            "    const/4 v5, 0x0\n\n"
+            "    aput-object v0, v4, v5\n\n"
+            "    const/4 v5, 0x1\n\n"
+            "    aput-object v1, v4, v5\n\n"
+            "    const/4 v5, 0x2\n\n"
+            "    aput-object v2, v4, v5\n\n"
+            "    const/4 v5, 0x3\n\n"
+            "    aput-object v3, v4, v5\n\n"
+            "    invoke-direct {p0, v4}, LA4/g;-><init>([LA4/b;)V"
+        )
+        if old_block in m_body and old_tail in m_body:
+            m_body = m_body.replace(old_block, "    .locals 6\n", 1).replace(old_tail, new_tail, 1)
+            ws.write(p, txt[: m_meth.start(1)] + m_body + txt[m_meth.end(1) :])
+            notes.append(f"ProVideoModuleUI={p.relative_to(ws.root)}(patched)")
+            pv_ok = True
+            break
+    if not pv_ok:
+        return False, "Failed to patch ProVideoModuleUI.e() for 0xc1"
+
+    # 4. PickerView / LA4/C1 (:pswitch_18 for 0xc1): keep OnClickListener on camera_picker_new_layout
+    pub_xml = ws.root / "res" / "values" / "public.xml"
+    picker_new_id = "0x7f0b01a5"
+    if pub_xml.is_file():
+        m_pub = re.search(r'<public type="id" name="camera_picker_new_layout" id="(0x[0-9a-fA-F]+)"', pub_xml.read_text(encoding="utf-8"))
+        if m_pub:
+            picker_new_id = m_pub.group(1)
+
+    c1_hits = ws.find_files_containing("0x7f0b0d5b", "0x7f0b089a", "setOnClickListener")
+    c1_ok = False
+    for p in c1_hits:
+        txt = ws.read(p)
+        pat_c1 = re.compile(
+            r'(const (v\d+), 0x7f0b0d5b\s+if-eq (v\d+), \2, (:cond_\w+)\s+)'
+            r'(iget-object \3, [pv]\d+, [^\n]+\s+const/\d+ v\d+, 0x0\s+invoke-virtual \{\3, v\d+\}, Landroid/view/View;->setOnClickListener)'
+        )
+        m_c1 = pat_c1.search(txt)
+        if m_c1:
+            inject = (
+                f"const {m_c1.group(2)}, {picker_new_id}\n\n"
+                f"    if-eq {m_c1.group(3)}, {m_c1.group(2)}, {m_c1.group(4)}\n\n    "
+            )
+            txt = txt[: m_c1.start(5)] + inject + txt[m_c1.start(5) :]
+            ws.write(p, txt)
+            notes.append(f"PickerClick={p.relative_to(ws.root)}(patched)")
+            c1_ok = True
+            break
+        elif re.search(rf'0x7f0b0d5b[\s\S]{{0,120}}{re.escape(picker_new_id)}', txt):
+            notes.append(f"PickerClick={p.relative_to(ws.root)}(already)")
+            c1_ok = True
+            break
+    if not c1_ok:
+        return False, "Failed to patch PickerClick (:pswitch_18) for camera_picker_new_layout"
+
+    # 5. ComponentManuallyLens (s2/B0.q(I)): return empty rear-lens map when mCameraId == 1 (Front)
+    lens_hits = ws.find_files_containing("pref_camera_zoom_mode_entry_ultra_abbr", "Ls2/B0$c;")
+    lens_ok = False
+    for p in lens_hits:
+        txt = ws.read(p)
+        m_q = re.search(r'(.method public final q\(I\)Ls2/B0\$c;[\s\S]*?\.end method)', txt)
+        if not m_q:
+            continue
+        q_body = m_q.group(1)
+        if ":cond_front_guard_ok" in q_body:
+            notes.append(f"FrontLensGuard={p.relative_to(ws.root)}(already)")
+            lens_ok = True
+            break
+        anchor = "    invoke-virtual {p0, p1}, Ls2/B0;->getKey(I)Ljava/lang/String;\n\n    new-instance p0, Ljava/util/LinkedHashMap;"
+        guard = (
+            "    invoke-virtual {p0, p1}, Ls2/B0;->getKey(I)Ljava/lang/String;\n\n"
+            "    iget v1, p0, Ls2/B0;->a:I\n\n"
+            "    const/4 v2, 0x1\n\n"
+            "    if-ne v1, v2, :cond_front_guard_ok\n\n"
+            "    new-instance p0, Ljava/util/LinkedHashMap;\n\n"
+            "    invoke-direct {p0}, Ljava/util/LinkedHashMap;-><init>()V\n\n"
+            "    iput-object p0, v0, Ls2/B0$c;->a:Ljava/util/LinkedHashMap;\n\n"
+            "    return-object v0\n\n"
+            "    :cond_front_guard_ok\n"
+            "    new-instance p0, Ljava/util/LinkedHashMap;"
+        )
+        if anchor in q_body:
+            q_body = q_body.replace(anchor, guard, 1)
+            ws.write(p, txt[: m_q.start(1)] + q_body + txt[m_q.end(1) :])
+            notes.append(f"FrontLensGuard={p.relative_to(ws.root)}(patched)")
+            lens_ok = True
+            break
+    if not lens_ok:
+        return False, "Failed to patch FrontLensGuard in s2/B0.q(I)"
+
+    return True, ", ".join(notes)
+
+
+def patch_compat_pro_video_lut_without_log(ws: SmaliWorkspace):
+    """
+    Allow Live .cube / Film LUT selector in Pro Video (0xb4) even when 10-bit Log is OFF.
+    """
+    hits = ws.find_files_containing('"pref_camera_pro_video_log_lut_select_position"', "0x7f080775")
+    for p in hits:
+        txt = ws.read(p)
+        m_r = re.search(r'(\.method public static r\(Ljava/util/ArrayList;\)V[\s\S]*?\.end method)', txt)
+        if not m_r:
+            continue
+        body = m_r.group(1)
+        pat_call = re.compile(
+            r'invoke-static \{v0\}, Lcom/android/camera/data/data/x;->n0\(I\)Z\s+move-result (v\d+)'
+        )
+        matches = list(pat_call.finditer(body))
+        if not matches:
+            if "const/4 v1, 0x1" in body and "0x7f080775" in body:
+                return True, f"already patched ({p.relative_to(ws.root)})"
+            continue
+        new_body = pat_call.sub(lambda m: f"const/4 {m.group(1)}, 0x1", body)
+        ws.write(p, txt[: m_r.start(1)] + new_body + txt[m_r.end(1) :])
+        return True, f"patched {len(matches)} Log-LUT gate(s) in {p.relative_to(ws.root)}"
+    return False, "Could not locate Pro Video LUT method r(ArrayList)"
+
+
 # ---------------------------------------------------------------------------
 # Version suffix tagging in apktool.yml
 # ---------------------------------------------------------------------------
+
+
+
+def patch_compat_pro_2x_isz_pill(ws: SmaliWorkspace):
+    """
+    Enable 2x In-Sensor Zoom (ISZ) quick-zoom pill in Rear Pro Photo (0xa7) & Pro Video (0xb4)
+    by bypassing the Te/b;->N1()Z gate in Zoom2:DataSource (Tl/d;->b(I)[F).
+    """
+    hits = ws.find_files_containing('"Zoom2:DataSource"', "->N1()Z")
+    for p in hits:
+        ftxt = ws.read(p)
+        m_b = re.search(r'(\.method public final b\(I\)\[F[\s\S]*?\.end method)', ftxt)
+        if not m_b:
+            continue
+        body = m_b.group(1)
+        pat = re.compile(
+            r'invoke-virtual \{(v\d+)\}, ' + re.escape(ws.wrapper_cls) + r'->N1\(\)Z\s+move-result \1'
+        )
+        m_call = pat.search(body)
+        if not m_call:
+            if "const/4 v1, 0x1" in body and "0x40000000" in body:
+                return True, f"already patched ({p.relative_to(ws.root)})"
+            continue
+        new_body = pat.sub(lambda m: f"const/4 {m.group(1)}, 0x1", body, count=1)
+        ws.write(p, ftxt[: m_b.start(1)] + new_body + ftxt[m_b.end(1) :])
+        return True, f"enabled 2x ISZ pill in {p.relative_to(ws.root)}"
+    return False, "Could not locate Zoom2:DataSource b(I)[F"
+
 
 def patch_version_suffix(root: Path, suffix: str):
     if not suffix:
@@ -2341,6 +2721,10 @@ PATCH_FUNCS = {
     "compat_leica_limited_toast": patch_compat_leica_limited_toast,
     "compat_fix_50mp_blob_buffer": patch_compat_fix_50mp_blob_buffer,
     "compat_fix_ultrahdr_when_hdr_off": patch_compat_fix_ultrahdr_when_hdr_off,
+    "compat_disable_telemetry_and_push": patch_compat_disable_telemetry_and_push,
+    "compat_enable_front_pro_mode": patch_compat_enable_front_pro_mode,
+    "compat_pro_video_lut_without_log": patch_compat_pro_video_lut_without_log,
+    "compat_pro_2x_isz_pill": patch_compat_pro_2x_isz_pill,
     "leitz_force_lcc_theme": patch_leitz_force_lcc_theme,
     "leica_cloud_filter_device": patch_leica_cloud_filter_device,
     "leica_cloud_filter_custom_json": patch_leica_cloud_filter_custom_json,

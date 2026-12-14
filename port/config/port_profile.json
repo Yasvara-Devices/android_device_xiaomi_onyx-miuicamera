@@ -15,7 +15,11 @@
     "compat_fresh_thumbnail": true,
     "compat_leica_limited_toast": true,
     "compat_fix_50mp_blob_buffer": true,
-    "compat_fix_ultrahdr_when_hdr_off": true
+    "compat_fix_ultrahdr_when_hdr_off": true,
+    "compat_disable_telemetry_and_push": true,
+    "compat_enable_front_pro_mode": true,
+    "compat_pro_video_lut_without_log": true,
+    "compat_pro_2x_isz_pill": true
   },
   "leica_leitzphone_patches": {
     "leitz_force_lcc_theme": true,
@@ -34,7 +38,9 @@
     "theme_cv_type": {
       "enabled": true,
       "type": "int_array",
-      "value": [16],
+      "value": [
+        16
+      ],
       "desc": "Switch camera UI theme from standard (0x11) to Leica CV theme (0x10)"
     },
     "support_cv_type": {
@@ -86,10 +92,10 @@
       "desc": "DISABLED on onyx: resolves to B2()Z (Cinemaster / Pro Video HDR10+ flag, not needed by Smooth Zoom Mod)"
     },
     "smooth_zoom_bar_v2_b": {
-      "enabled": false,
+      "enabled": true,
       "type": "bool",
       "value": true,
-      "desc": "DISABLED on onyx: resolves to S8()Z (isVideoHdr10OrPlusModeSupported flagship flag; stock onyx already enables Q8()Z for native HDR10)"
+      "desc": "Enable Pro Video (0xb4) module gate (Te/b.w2 -> S8()Z) along with Pro Video Waveform Graph & Audio Map"
     },
     "zoom_manager_flagship": {
       "enabled": true,
@@ -192,6 +198,36 @@
       "type": "int",
       "value": 4,
       "desc": "Leica Master Lens (CvLens v4: 35mm / 50mm / 75mm / 90mm)"
+    },
+    "front_mfnr": {
+      "enabled": true,
+      "type": "bool",
+      "value": true,
+      "desc": "Enable Front Camera MFNR multi-frame noise reduction (G7)"
+    },
+    "quickshot_zsl": {
+      "enabled": true,
+      "type": "bool",
+      "value": true,
+      "desc": "Enable QuickShot Multi-Frame to ZSL fast shutter (f3)"
+    },
+    "quickshot_support_lenses": {
+      "enabled": true,
+      "type": "string",
+      "value": "ULTRA_WIDE:FRONT",
+      "desc": "Enable QuickShot ZSL on Ultra-Wide and Front lenses (F8)"
+    },
+    "uw_ldc_support": {
+      "enabled": true,
+      "type": "bool",
+      "value": true,
+      "desc": "Enable Ultra-Wide Lens Distortion Correction toggle in settings (U4)"
+    },
+    "supernight_fast_save": {
+      "enabled": true,
+      "type": "bool",
+      "value": true,
+      "desc": "Enable SuperNight fast preview thumbnail & faster shot-to-shot recovery (p2)"
     }
   }
 }
