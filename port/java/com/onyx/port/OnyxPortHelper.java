@@ -13,6 +13,7 @@ import android.content.pm.PackageInfo;
 import android.content.res.AssetManager;
 import android.media.ImageReader;
 import android.net.Uri;
+import android.system.Os;
 import android.util.Log;
 import android.util.Range;
 import android.view.animation.PathInterpolator;
@@ -102,16 +103,15 @@ public final class OnyxPortHelper {
     // =========================================================================
 
     public static ImageReader createImageReader(int width, int height, int format, int maxImages) {
-        boolean isHighResCompressed =
-                (format == 0x100 || format == 0x1005 || format == 0x48454946)
-                        && (width >= 5000 || height >= 5000);
+        boolean isCompressed =
+                (format == 0x100 || format == 0x1005 || format == 0x48454946);
         boolean isRaw =
                 (format == 0x20 || format == 0x24 || format == 0x25 || format == 0x26);
-        if (isHighResCompressed || isRaw) {
+        if (isCompressed || isRaw) {
             try {
                 // USAGE_CPU_READ_OFTEN | GRALLOC_USAGE_RENDERSCRIPT -> flexibleConsumer=false
                 // Bypasses SessionConfigurationUtils.roundBufferDimensionNearest() on MockCamera
-                // (prevents 50MP 4.48MB BLOB clamp and RAW16 format=0x20 onConfigureFailed).
+                // (prevents 4.48MB BLOB clamp on 12MP+watermark/50MP JPEGs and RAW16 onConfigureFailed).
                 ImageReader ir = ImageReader.newInstance(width, height, format, maxImages, 0x100003L);
                 Log.i(TAG, "MockCamera ImageReader usage=0x100003 " + width + "x" + height + " fmt=" + format);
                 return ir;
@@ -1269,6 +1269,156 @@ public final class OnyxPortHelper {
         } catch (Throwable t) {
             Log.w(TAG, "writeFilteredStream fallback", t);
             out.write(raw, 0, len);
+        }
+    }
+
+    // =========================================================================
+    // 6. Direct POSIX/Java MiSys Replacement (Drops hypsys_vendor / IMiSysImpl)
+    // =========================================================================
+
+    private static File resolveMisysFile(String dir, String name) {
+        if (dir == null || dir.isEmpty()) return null;
+        if (name == null || name.isEmpty()) return new File(dir);
+        if (name.charAt(0) == '/' || name.indexOf('\0') >= 0) return null;
+        if (name.equals("..") || name.startsWith("../") || name.endsWith("/..") || name.contains("/../")) {
+            return null;
+        }
+        return new File(dir, name);
+    }
+
+    private static void chmodSafe(File f, int mode) {
+        if (f == null) return;
+        try {
+            Os.chmod(f.getPath(), mode);
+            return;
+        } catch (Throwable ignored) {}
+        try {
+            f.setReadable(true, false);
+            f.setWritable(true, false);
+            if (f.isDirectory()) {
+                f.setExecutable(true, false);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean mkdirsChmod(File dir) {
+        if (dir == null) return false;
+        if (dir.isDirectory()) {
+            chmodSafe(dir, 0777);
+            return true;
+        }
+        File parent = dir.getParentFile();
+        if (parent != null && !parent.exists()) {
+            if (!mkdirsChmod(parent)) return false;
+        }
+        boolean ok = dir.mkdir() || dir.isDirectory();
+        if (ok) {
+            chmodSafe(dir, 0777);
+        }
+        return ok;
+    }
+
+    private static boolean deleteRecursive(File f) {
+        if (f == null || !f.exists()) return true;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File c : children) {
+                    deleteRecursive(c);
+                }
+            }
+        }
+        return f.delete();
+    }
+
+    public static boolean misysErase(String dir, String name) {
+        try {
+            File f = resolveMisysFile(dir, name);
+            if (f == null) return false;
+            return deleteRecursive(f);
+        } catch (Throwable t) {
+            Log.w(TAG, "misysErase failed: " + dir + "/" + name, t);
+            return false;
+        }
+    }
+
+    public static boolean misysExists(String dir, String name) {
+        try {
+            File f = resolveMisysFile(dir, name);
+            return f != null && f.exists();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static boolean misysMkdir(String dir, String name) {
+        try {
+            File f = resolveMisysFile(dir, name);
+            return mkdirsChmod(f);
+        } catch (Throwable t) {
+            Log.w(TAG, "misysMkdir failed: " + dir + "/" + name, t);
+            return false;
+        }
+    }
+
+    public static byte[] misysRead(String dir, String name) {
+        try {
+            File f = resolveMisysFile(dir, name);
+            if (f == null || !f.isFile()) return null;
+            long len = f.length();
+            if (len <= 0 || len > 64L * 1024L * 1024L) return null;
+            byte[] buf = new byte[(int) len];
+            try (FileInputStream in = new FileInputStream(f)) {
+                int off = 0;
+                while (off < buf.length) {
+                    int n = in.read(buf, off, buf.length - off);
+                    if (n < 0) break;
+                    off += n;
+                }
+                return (off == buf.length) ? buf : Arrays.copyOf(buf, off);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "misysRead failed: " + dir + "/" + name, t);
+            return null;
+        }
+    }
+
+    public static boolean misysWrite(String dir, String name, byte[] data) {
+        if (data == null) return false;
+        try {
+            File f = resolveMisysFile(dir, name);
+            if (f == null) return false;
+            File parent = f.getParentFile();
+            if (parent != null && !parent.exists()) {
+                mkdirsChmod(parent);
+            }
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                out.write(data);
+                out.flush();
+            }
+            chmodSafe(f, 0666);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "misysWrite failed: " + dir + "/" + name, t);
+            return false;
+        }
+    }
+
+    public static boolean misysCopy(String srcDir, String srcName, String dstDir, String dstName) {
+        try {
+            File src = resolveMisysFile(srcDir, srcName);
+            File dst = resolveMisysFile(dstDir, dstName);
+            if (src == null || dst == null || !src.isFile()) return false;
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.exists()) {
+                mkdirsChmod(parent);
+            }
+            copyFile(src, dst);
+            chmodSafe(dst, 0666);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "misysCopy failed: " + srcDir + "/" + srcName + " -> " + dstDir + "/" + dstName, t);
+            return false;
         }
     }
 }

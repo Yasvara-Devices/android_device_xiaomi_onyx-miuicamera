@@ -510,24 +510,32 @@ def patch_compat_fresh_thumbnail(ws: SmaliWorkspace):
 
 
 def patch_compat_leica_limited_toast(ws: SmaliWorkspace):
-    """Suppress pref_camera_leica_limited popup if present."""
-    res_id = ws.r_string.get("pref_camera_leica_limited")
-    if not res_id:
-        return True, "No pref_camera_leica_limited resource id (not needed)"
-    hex_id = hex(res_id)
-    hits = ws.find_files_containing(hex_id)
+    """Suppress pref_camera_leica_limited and permission_error ('权限受限，请联系研发') popups."""
+    targets = []
+    leica_id = ws.r_string.get("pref_camera_leica_limited")
+    if leica_id:
+        targets.append(("pref_camera_leica_limited", hex(leica_id)))
+    perm_id = ws.r_string.get("permission_error") or ws.r_string.get("hb2")
+    if perm_id:
+        targets.append(("permission_error", hex(perm_id)))
+    if not targets:
+        return True, "No toast resource ids found (not needed)"
     patched = []
-    for p in hits:
-        if "R$" in p.name or ws.read(p).count(".field public static final") > 100:
-            continue
-        txt = ws.read(p)
-        pat = re.compile(rf"(\s*const [pv]\d+, {re.escape(hex_id)}\s+invoke-static \{{[^}}]+\}}, L[^;]+;->\w+\(Landroid/content/Context;IZ\)V)")
-        if pat.search(txt):
-            ws.write(p, pat.sub("\n    nop", txt))
-            patched.append(str(p.relative_to(ws.root)))
+    for label, hex_id in targets:
+        hits = ws.find_files_containing(hex_id)
+        for p in hits:
+            if "R$" in p.name or ws.read(p).count(".field public static final") > 100:
+                continue
+            txt = ws.read(p)
+            pat = re.compile(
+                rf"(\s*const [pv]\d+, {re.escape(hex_id)}\s+invoke-static \{{[^}}]+\}}, L[^;]+;->\w+\(Landroid/(?:content/Context|app/Activity);I(?:Z)?\)V)"
+            )
+            if pat.search(txt):
+                ws.write(p, pat.sub("\n    nop", txt))
+                patched.append(f"{label}({hex_id}) in {p.relative_to(ws.root)}")
     if patched:
-        return True, f"Suppressed Leica limited popup in {patched}"
-    return True, f"No active toast caller for {hex_id} in this build (clean)"
+        return True, f"Suppressed toast(s): {', '.join(patched)}"
+    return True, f"No active toast caller for {[h for _, h in targets]} in this build (clean)"
 
 
 # ---------------------------------------------------------------------------
@@ -2704,12 +2712,117 @@ def patch_version_suffix(root: Path, suffix: str):
     return True, f"versionName: {cur} -> {new_ver}"
 
 
+def patch_compat_direct_misys_io(ws: SmaliWorkspace):
+    """
+    Replace MiSysProxyV2 (IMiSysImpl AIDL binder bridge) with direct POSIX/Java
+    file I/O via OnyxPortHelper (with 0777/0666 chmod) so /vendor/bin/hypsys_vendor
+    and vendor.xiaomi.hardware.misys.common-V3-ndk.so can be dropped completely.
+    """
+    ensure_onyx_port_helper(ws)
+    hits = ws.find_files_containing(
+        '"MiSysProxyV2"',
+        '"vendor.xiaomi.hardware.misys.common.IMiSysImpl/default"',
+    )
+    if not hits:
+        already = ws.find_files_containing("Lcom/onyx/port/OnyxPortHelper;->misysCopy(")
+        if already:
+            return True, f"Already patched ({already[0].relative_to(ws.root)})"
+        return False, "Could not locate MiSysProxyV2 class"
+
+    p = hits[0]
+    txt = ws.read(p)
+    method_pat = re.compile(
+        r"(^\.method public static (\w+)\(([^)]*)\)(\S+)\n)(.*?)(^\.end method)",
+        re.M | re.S,
+    )
+    replaced = []
+
+    def _repl(m):
+        hdr, name, args, ret, body, end = m.groups()
+        if "->EraseFileOrDirectory(" in body and args == "Ljava/lang/String;Ljava/lang/String;" and ret == "Z":
+            replaced.append(f"{name}->misysErase")
+            return (
+                f"{hdr}"
+                "    .locals 0\n\n"
+                "    invoke-static {p0, p1}, Lcom/onyx/port/OnyxPortHelper;->misysErase(Ljava/lang/String;Ljava/lang/String;)Z\n\n"
+                "    move-result p0\n\n"
+                "    return p0\n"
+                f"{end}"
+            )
+        if "->IsExists(" in body and args == "Ljava/lang/String;Ljava/lang/String;" and ret == "Z":
+            replaced.append(f"{name}->misysExists")
+            return (
+                f"{hdr}"
+                "    .locals 0\n\n"
+                "    invoke-static {p0, p1}, Lcom/onyx/port/OnyxPortHelper;->misysExists(Ljava/lang/String;Ljava/lang/String;)Z\n\n"
+                "    move-result p0\n\n"
+                "    return p0\n"
+                f"{end}"
+            )
+        if "->MiSysCreateFolder(" in body and args == "Ljava/lang/String;Ljava/lang/String;" and ret == "Z":
+            replaced.append(f"{name}->misysMkdir")
+            return (
+                f"{hdr}"
+                "    .locals 0\n\n"
+                "    invoke-static {p0, p1}, Lcom/onyx/port/OnyxPortHelper;->misysMkdir(Ljava/lang/String;Ljava/lang/String;)Z\n\n"
+                "    move-result p0\n\n"
+                "    return p0\n"
+                f"{end}"
+            )
+        if ("->MiSysReadBuffer(" in body or "->GetFileSize(" in body or "->ReadFromFile(" in body) and args == "Ljava/lang/String;Ljava/lang/String;" and ret == "[B":
+            replaced.append(f"{name}->misysRead")
+            return (
+                f"{hdr}"
+                "    .locals 0\n\n"
+                "    invoke-static {p0, p1}, Lcom/onyx/port/OnyxPortHelper;->misysRead(Ljava/lang/String;Ljava/lang/String;)[B\n\n"
+                "    move-result-object p0\n\n"
+                "    return-object p0\n"
+                f"{end}"
+            )
+        if "->MiSysWriteBuffer(" in body and args == "Ljava/lang/String;Ljava/lang/String;[B" and ret == "Z":
+            replaced.append(f"{name}->misysWrite")
+            return (
+                f"{hdr}"
+                "    .locals 0\n\n"
+                "    invoke-static {p0, p1, p2}, Lcom/onyx/port/OnyxPortHelper;->misysWrite(Ljava/lang/String;Ljava/lang/String;[B)Z\n\n"
+                "    move-result p0\n\n"
+                "    return p0\n"
+                f"{end}"
+            )
+        if "->WriteToFile(" in body and args == "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;" and ret == "Z":
+            replaced.append(f"{name}->misysCopy")
+            return (
+                f"{hdr}"
+                "    .locals 0\n\n"
+                "    invoke-static {p0, p1, p2, p3}, Lcom/onyx/port/OnyxPortHelper;->misysCopy(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z\n\n"
+                "    move-result p0\n\n"
+                "    return p0\n"
+                f"{end}"
+            )
+        if "waitForDeclaredService" in body and args == "" and ret == "V":
+            replaced.append(f"{name}->noop")
+            return (
+                f"{hdr}"
+                "    .locals 0\n\n"
+                "    return-void\n"
+                f"{end}"
+            )
+        return m.group(0)
+
+    new_txt = method_pat.sub(_repl, txt)
+    if len(replaced) < 6:
+        return False, f"Only matched {len(replaced)} MiSysProxyV2 methods in {p.relative_to(ws.root)}: {replaced}"
+    ws.write(p, new_txt)
+    return True, f"Direct POSIX I/O in {p.relative_to(ws.root)}: {', '.join(replaced)}"
+
+
 # ---------------------------------------------------------------------------
 # Main runner
 # ---------------------------------------------------------------------------
 
 PATCH_FUNCS = {
     "compat_global_mod_device": patch_compat_global_mod_device,
+    "compat_direct_misys_io": patch_compat_direct_misys_io,
     "compat_disable_safe_check": patch_compat_disable_safe_check,
     "compat_enable_live_photo": patch_compat_enable_live_photo,
     "compat_enable_live_ocr": patch_compat_enable_live_ocr,
