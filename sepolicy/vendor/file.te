@@ -3,3 +3,8 @@
 
 # MIVI HEIC encoder (yuv2Heic / libheichal / AMediaMuxer) memfd buffer.
 type hal_camera_default_tmpfs, file_type;
+
+# Allow categorized app domains (platform_app_36 / priv_app_36 at s0:c512,c768)
+# to stage watermark/font/MIVI files directly in /data/vendor/camera (s0) via
+# compat_direct_misys_io, and allow hal_camera_default (s0) to read them back.
+typeattribute vendor_camera_data_file mlstrustedobject;
