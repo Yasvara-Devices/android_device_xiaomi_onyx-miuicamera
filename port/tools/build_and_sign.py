@@ -140,6 +140,14 @@ def main():
         shutil.rmtree(patch_dir)
     subprocess.run(["cp", "-a", "--reflink=auto", str(clean_dec), str(patch_dir)], check=True)
 
+    tm_logos_src = PORT_ROOT / "assets" / "timemark_logos"
+    if tm_logos_src.is_dir():
+        tm_logos_dst = patch_dir / "assets" / "timemark_logos"
+        if tm_logos_dst.exists():
+            shutil.rmtree(tm_logos_dst)
+        shutil.copytree(tm_logos_src, tm_logos_dst)
+        print(f"[build] Bundled {len(list(tm_logos_dst.glob('*.png')))} Timemark brand logos -> assets/timemark_logos/", flush=True)
+
     report_path = PORT_ROOT / "out" / "patch_report.json"
     patch_cmd = [
         sys.executable,

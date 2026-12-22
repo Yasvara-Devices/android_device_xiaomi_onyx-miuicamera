@@ -20,7 +20,8 @@
     "compat_disable_telemetry_and_push": true,
     "compat_enable_front_pro_mode": true,
     "compat_pro_video_lut_without_log": true,
-    "compat_pro_2x_isz_pill": true
+    "compat_pro_2x_isz_pill": true,
+    "compat_m3e_adaptive_icon": true
   },
   "leica_leitzphone_patches": {
     "leitz_force_lcc_theme": true,
@@ -33,7 +34,8 @@
     "watermark_unlock_all": true,
     "watermark_fix_missing_poco_logos": true,
     "watermark_fix_gallery_lag": true,
-    "watermark_brand_switcher_menu": true
+    "watermark_brand_switcher_menu": true,
+    "watermark_live_preview_button": true
   },
   "onyx_feature_overrides": {
     "theme_cv_type": {

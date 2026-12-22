@@ -1220,33 +1220,46 @@ public final class OnyxPortHelper {
         if (buf == null) return null;
         try {
             int mode = getUltraHdrMode();
-            if (mode == 2) return buf;
+            boolean tmOn = TimemarkManager.isEnabled();
+            if (mode == 2 && !tmOn) return buf;
             int limit = buf.limit();
             if (limit < 16) return buf;
+            byte[] srcBytes;
+            int srcOff;
             if (buf.hasArray()) {
-                byte[] arr = buf.array();
-                int off = buf.arrayOffset();
-                int flags = inspectJpegHeaders(arr, off, limit);
-                if (!shouldStrip(flags, mode)) return buf;
-                ExposedBaos baos = new ExposedBaos(limit);
-                if (!writeFilteredJpeg(arr, off, limit, mode, baos)) return buf;
-                return ByteBuffer.wrap(baos.toByteArray());
+                srcBytes = buf.array();
+                srcOff = buf.arrayOffset();
             } else {
-                // Direct ByteBuffer: inspect first 128 KB before allocating full buffer
-                int headLen = Math.min(limit, 131072);
-                byte[] head = new byte[headLen];
+                srcBytes = new byte[limit];
                 ByteBuffer dup = buf.duplicate();
                 dup.position(0);
-                dup.get(head, 0, headLen);
-                int flags = inspectJpegHeaders(head, 0, headLen);
-                if (!shouldStrip(flags, mode)) return buf;
-                byte[] full = new byte[limit];
-                dup.position(0);
-                dup.get(full, 0, limit);
-                ExposedBaos baos = new ExposedBaos(limit);
-                if (!writeFilteredJpeg(full, 0, limit, mode, baos)) return buf;
-                return ByteBuffer.wrap(baos.toByteArray());
+                dup.get(srcBytes, 0, limit);
+                srcOff = 0;
             }
+            byte[] working = srcBytes;
+            int workOff = srcOff;
+            int workLen = limit;
+            if (tmOn) {
+                byte[] stamped = TimemarkManager.applyToJpegIfEnabled(working, workOff, workLen);
+                if (stamped != null) {
+                    working = stamped;
+                    workOff = 0;
+                    workLen = stamped.length;
+                }
+            }
+            if (mode != 2) {
+                int flags = inspectJpegHeaders(working, workOff, workLen);
+                if (shouldStrip(flags, mode)) {
+                    ExposedBaos baos = new ExposedBaos(workLen);
+                    if (writeFilteredJpeg(working, workOff, workLen, mode, baos)) {
+                        return ByteBuffer.wrap(baos.toByteArray());
+                    }
+                }
+            }
+            if (working != srcBytes) {
+                return ByteBuffer.wrap(working, workOff, workLen);
+            }
+            return buf;
         } catch (Throwable t) {
             Log.w(TAG, "filterUltraHdrBuffer fallback", t);
             return buf;
@@ -1256,7 +1269,8 @@ public final class OnyxPortHelper {
     public static void writeFilteredStream(StorageWriter writer, OutputStream out) throws IOException {
         if (writer == null || out == null) return;
         int mode = getUltraHdrMode();
-        if (mode == 2) {
+        boolean tmOn = TimemarkManager.isEnabled();
+        if (mode == 2 && !tmOn) {
             writer.__SYM_SW_ORIG__(out);
             return;
         }
@@ -1265,7 +1279,18 @@ public final class OnyxPortHelper {
         byte[] raw = baos.rawBuf();
         int len = baos.rawCount();
         try {
-            writeFilteredJpeg(raw, 0, len, mode, out);
+            if (tmOn) {
+                byte[] stamped = TimemarkManager.applyToJpegIfEnabled(raw, 0, len);
+                if (stamped != null) {
+                    raw = stamped;
+                    len = stamped.length;
+                }
+            }
+            if (mode != 2) {
+                writeFilteredJpeg(raw, 0, len, mode, out);
+            } else {
+                out.write(raw, 0, len);
+            }
         } catch (Throwable t) {
             Log.w(TAG, "writeFilteredStream fallback", t);
             out.write(raw, 0, len);

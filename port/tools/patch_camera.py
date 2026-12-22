@@ -2667,6 +2667,119 @@ def patch_compat_pro_video_lut_without_log(ws: SmaliWorkspace):
 
 
 
+def patch_compat_m3e_adaptive_icon(ws: SmaliWorkspace):
+    """
+    Replace MiuiCamera's legacy square mipmap icon with a native Android Adaptive Icon
+    + Material 3 Expressive (M3E) Monochrome Themed Icon in res/mipmap-anydpi-v26/fmm.xml
+    and add android:roundIcon="@mipmap/fmm" in AndroidManifest.xml.
+    """
+    res_dir = ws.root / "res"
+    manifest = ws.root / "AndroidManifest.xml"
+    if not res_dir.is_dir() or not manifest.is_file():
+        return False, "res/ or AndroidManifest.xml not found"
+
+    drawable_dir = res_dir / "drawable"
+    mipmap_v26_dir = res_dir / "mipmap-anydpi-v26"
+    drawable_dir.mkdir(parents=True, exist_ok=True)
+    mipmap_v26_dir.mkdir(parents=True, exist_ok=True)
+
+    bg_xml = """<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <gradient
+        android:type="linear"
+        android:angle="315"
+        android:startColor="#F5F7FA"
+        android:endColor="#D5DDE8" />
+</shape>
+"""
+
+    fg_xml = """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#1A000000"
+        android:pathData="M54,27.2 A27.4,27.4 0 1,0 54,82.0 A27.4,27.4 0 1,0 54,27.2 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,27.8 A26.2,26.2 0 1,0 54,80.2 A26.2,26.2 0 1,0 54,27.8 Z" />
+    <path
+        android:fillColor="#CFD7E3"
+        android:pathData="M54,29.4 A24.6,24.6 0 1,0 54,78.6 A24.6,24.6 0 1,0 54,29.4 Z" />
+    <path
+        android:fillColor="#171A21"
+        android:pathData="M54,31.2 A22.8,22.8 0 1,0 54,76.8 A22.8,22.8 0 1,0 54,31.2 Z" />
+    <path
+        android:fillColor="#262C38"
+        android:pathData="M54,35.6 A18.4,18.4 0 1,0 54,72.4 A18.4,18.4 0 1,0 54,35.6 Z" />
+    <path
+        android:fillColor="#0B0D12"
+        android:pathData="M54,38.8 A15.2,15.2 0 1,0 54,69.2 A15.2,15.2 0 1,0 54,38.8 Z" />
+    <path
+        android:fillColor="#1C314E"
+        android:pathData="M54,43.4 A10.6,10.6 0 1,0 54,64.6 A10.6,10.6 0 1,0 54,43.4 Z" />
+    <path
+        android:fillColor="#05070A"
+        android:pathData="M54,47.4 A6.6,6.6 0 1,0 54,60.6 A6.6,6.6 0 1,0 54,47.4 Z" />
+    <path
+        android:fillColor="#D8FFFFFF"
+        android:pathData="M48.0,45.2 A2.7,2.7 0 1,0 48.0,50.6 A2.7,2.7 0 1,0 48.0,45.2 Z" />
+    <path
+        android:fillColor="#5593C5FD"
+        android:pathData="M59.4,58.2 A1.5,1.5 0 1,0 59.4,61.2 A1.5,1.5 0 1,0 59.4,58.2 Z" />
+    <path
+        android:fillColor="#E30613"
+        android:pathData="M78.0,27.0 A3.0,3.0 0 1,0 78.0,33.0 A3.0,3.0 0 1,0 78.0,27.0 Z" />
+</vector>
+"""
+
+    mono_xml = """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd"
+        android:pathData="M54,30.5 A23.5,23.5 0 1,0 54,77.5 A23.5,23.5 0 1,0 54,30.5 Z M54,38.5 A15.5,15.5 0 1,0 54,69.5 A15.5,15.5 0 1,0 54,38.5 Z" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M54,44.5 A9.5,9.5 0 1,0 54,63.5 A9.5,9.5 0 1,0 54,44.5 Z" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M76.5,28.1 A3.4,3.4 0 1,0 76.5,34.9 A3.4,3.4 0 1,0 76.5,28.1 Z" />
+</vector>
+"""
+
+    adaptive_xml = """<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/onyx_ic_launcher_bg" />
+    <foreground android:drawable="@drawable/onyx_ic_launcher_fg" />
+    <monochrome android:drawable="@drawable/onyx_ic_launcher_mono" />
+</adaptive-icon>
+"""
+
+    (drawable_dir / "onyx_ic_launcher_bg.xml").write_text(bg_xml, encoding="utf-8")
+    (drawable_dir / "onyx_ic_launcher_fg.xml").write_text(fg_xml, encoding="utf-8")
+    (drawable_dir / "onyx_ic_launcher_mono.xml").write_text(mono_xml, encoding="utf-8")
+    (mipmap_v26_dir / "fmm.xml").write_text(adaptive_xml, encoding="utf-8")
+
+    m_text = manifest.read_text(encoding="utf-8")
+    if 'android:roundIcon=' not in m_text and 'android:icon="@mipmap/fmm"' in m_text:
+        m_text = m_text.replace(
+            'android:icon="@mipmap/fmm"',
+            'android:icon="@mipmap/fmm" android:roundIcon="@mipmap/fmm"',
+            1,
+        )
+        manifest.write_text(m_text, encoding="utf-8")
+
+    return True, "Installed M3E adaptive + monochrome icon (mipmap-anydpi-v26/fmm.xml + roundIcon)"
+
+
 def patch_compat_pro_2x_isz_pill(ws: SmaliWorkspace):
     """
     Enable 2x In-Sensor Zoom (ISZ) quick-zoom pill in Rear Pro Photo (0xa7) & Pro Video (0xb4)
@@ -2816,6 +2929,183 @@ def patch_compat_direct_misys_io(ws: SmaliWorkspace):
     return True, f"Direct POSIX I/O in {p.relative_to(ws.root)}: {', '.join(replaced)}"
 
 
+def patch_watermark_live_preview_button(ws: SmaliWorkspace):
+    """
+    Wire a top-bar Live Watermark Preview toggle button (right to the left of the
+    Leica Vibrant/Authentic button) directly into MiuiCamera's native
+    FragmentWatermarkPreview engine so the viewfinder previews the exact active
+    watermark (Leica, Film, Disney, Classic, Tag, Custom) in real time.
+
+    Hooks:
+      1. MainTopBarLayout.onAttachedToWindow() -> WatermarkPreviewOverlay.attach(this)
+      2. FragmentWatermarkPreview.initView(View) -> WatermarkPreviewOverlay.registerPreviewFragment(this, view, refreshMethod)
+      3. Preview gate method (e.g. Fe/c;->u(wmManager)Z checking "wmManager" + "preview")
+         -> returns WatermarkPreviewOverlay.isEnabled() for any enabled watermark.
+    """
+    ensure_onyx_port_helper(ws)
+    notes = []
+
+    # 1. Hook MainTopBarLayout.onAttachedToWindow()
+    rel_target = "com/android/camera2/compat/theme/custom/mm/top/MainTopBarLayout.smali"
+    matches = list(ws.root.glob(f"smali*/{rel_target}"))
+    if not matches:
+        return False, f"{rel_target} not found"
+    p_top = matches[0]
+    txt_top = ws.read(p_top)
+    hook_call = "    invoke-static {p0}, Lcom/onyx/port/WatermarkPreviewOverlay;->attach(Landroid/view/ViewGroup;)V\n"
+    if "Lcom/onyx/port/WatermarkPreviewOverlay;->attach" not in txt_top:
+        if ".method protected onAttachedToWindow()V" in txt_top or ".method public onAttachedToWindow()V" in txt_top:
+            m = re.search(
+                r"(\.method (?:protected|public) onAttachedToWindow\(\)V\b.*?)(    return-void\n\.end method)",
+                txt_top,
+                re.DOTALL,
+            )
+            if not m:
+                return False, f"onAttachedToWindow()V found in {p_top.relative_to(ws.root)} but unexpected body"
+            txt_top = txt_top[: m.start(2)] + hook_call + "\n" + txt_top[m.start(2) :]
+        else:
+            method_block = (
+                "\n\n# virtual methods\n"
+                ".method protected onAttachedToWindow()V\n"
+                "    .locals 0\n\n"
+                "    invoke-super {p0}, Landroid/widget/RelativeLayout;->onAttachedToWindow()V\n\n"
+                + hook_call
+                + "\n"
+                "    return-void\n"
+                ".end method\n"
+            )
+            txt_top = txt_top.rstrip() + method_block
+        ws.write(p_top, txt_top)
+        notes.append(f"topBar={p_top.relative_to(ws.root)}")
+    else:
+        notes.append("topBar=already_hooked")
+
+    # 2. Discover & hook FragmentWatermarkPreview.initView(View)
+    p_frag = None
+    refresh_method = None
+    for cand in ws.find_files_containing('"FragmentWatermarkPreview"'):
+        t = ws.read(cand)
+        if '"updateWatermarkContent: "' in t and ".method public final initView(Landroid/view/View;)V" in t:
+            p_frag = cand
+            m_ref = re.search(
+                r"\.method public final ([A-Za-z0-9_]+)\(\)V\b(?:(?!\.end method).)*?\"updateWatermarkContent: \"",
+                t,
+                re.DOTALL,
+            )
+            if m_ref:
+                refresh_method = m_ref.group(1)
+            break
+    if not p_frag or not refresh_method:
+        return False, "FragmentWatermarkPreview or updateWatermarkContent() not found"
+
+    txt_frag = ws.read(p_frag)
+    if "Lcom/onyx/port/WatermarkPreviewOverlay;->registerPreviewFragment" not in txt_frag:
+        m_init = re.search(
+            r"(\.method public final initView\(Landroid/view/View;\)V\n    \.locals )(\d+)(.*?)(    return-void\n\.end method)",
+            txt_frag,
+            re.DOTALL,
+        )
+        if not m_init:
+            return False, f"initView(View)V not matched in {p_frag.relative_to(ws.root)}"
+        new_locals = max(1, int(m_init.group(2)))
+        reg_snippet = (
+            f'    const-string v0, "{refresh_method}"\n\n'
+            "    invoke-static {p0, p1, v0}, Lcom/onyx/port/WatermarkPreviewOverlay;->registerPreviewFragment(Ljava/lang/Object;Landroid/view/View;Ljava/lang/String;)V\n\n"
+        )
+        txt_frag = (
+            txt_frag[: m_init.start(2)]
+            + str(new_locals)
+            + m_init.group(3)
+            + reg_snippet
+            + txt_frag[m_init.start(4) :]
+        )
+        ws.write(p_frag, txt_frag)
+        notes.append(f"frag={p_frag.relative_to(ws.root)}({refresh_method})")
+    else:
+        notes.append(f"frag=already_hooked({refresh_method})")
+
+    # 3. Patch native preview support gate (checks "wmManager" + "preview" -> delegate to WatermarkPreviewOverlay.isEnabled())
+    gate_patched = False
+    for cand in ws.find_files_containing('"wmManager"'):
+        t = ws.read(cand)
+        if '"preview"' not in t or "Lcom/xiaomi/cam/watermark/a;" not in t:
+            continue
+        m_gate = re.search(
+            r"(\.method public static (?:final )?[A-Za-z0-9_]+\(L[^;]+;\)Z\n(?:(?!\.end method).)*?\"wmManager\"(?:(?!\.end method).)*?invoke-virtual \{p0\}, (L[^;]+;->[A-Za-z0-9_]+\(\)Lcom/xiaomi/cam/watermark/a;)\n\n    move-result-object p0\n\n    if-eqz p0, :cond_\d+\n\n)((?:(?!\.end method).)*?\"preview\"(?:(?!\.end method).)*?)(\n\.end method)",
+            t,
+            re.DOTALL,
+        )
+        if not m_gate:
+            if "Lcom/onyx/port/WatermarkPreviewOverlay;->isEnabled()Z" in t:
+                gate_patched = True
+                notes.append(f"gate=already_patched({cand.relative_to(ws.root)})")
+                break
+            continue
+        replacement_tail = (
+            "    invoke-static {}, Lcom/onyx/port/WatermarkPreviewOverlay;->isEnabled()Z\n\n"
+            "    move-result p0\n\n"
+            "    return p0\n\n"
+            "    :cond_0\n"
+            "    :cond_1\n"
+            "    return v1"
+        )
+        # Keep original labels from the matched header (:cond_0 / :cond_1)
+        cond_labels = sorted(set(re.findall(r":cond_\d+", m_gate.group(1))))
+        label_block = "".join(f"    {lbl}\n" for lbl in cond_labels)
+        replacement_tail = (
+            "    invoke-static {}, Lcom/onyx/port/WatermarkPreviewOverlay;->isEnabled()Z\n\n"
+            "    move-result p0\n\n"
+            "    return p0\n\n"
+            + label_block
+            + "    return v1"
+        )
+        new_t = t[: m_gate.start(3)] + replacement_tail + t[m_gate.start(4) :]
+        ws.write(cand, new_t)
+        gate_patched = True
+        notes.append(f"gate={cand.relative_to(ws.root)}")
+        break
+
+    if not gate_patched:
+        return False, "native watermark preview gate ('wmManager'+'preview') not found"
+
+    # 4. Hook FragmentWatermarkPreview's render callable (e.g. LB5/g;->call()) so
+    #    outer-frame watermarks get a true transparent photo hole + 1:1 edge-pinned borders.
+    frag_cls_m = re.search(r"^\.class\s+.*?\s+(L[^;]+;)", txt_frag, re.MULTILINE)
+    frag_cls = frag_cls_m.group(1) if frag_cls_m else "LB5/p;"
+    render_hooked = False
+    for cand in ws.find_files_containing("Lcom/xiaomi/cam/watermark/a;"):
+        t = ws.read(cand)
+        if frag_cls not in t or "Ljava/util/concurrent/Callable;" not in t:
+            continue
+        if "Lcom/onyx/port/WatermarkPreviewOverlay;->renderPreviewBitmap" in t:
+            render_hooked = True
+            notes.append(f"render=already_hooked({cand.relative_to(ws.root)})")
+            break
+        m_call = re.search(
+            r"invoke-virtual \{([^}]+)\}, Lcom/xiaomi/cam/watermark/a;->[A-Za-z0-9_]+\(Landroid/app/Application;Landroid/graphics/Bitmap;L[^;]+;I\)Landroid/graphics/Bitmap;",
+            t,
+        )
+        if not m_call:
+            continue
+        regs = m_call.group(1)
+        new_invoke = (
+            f"invoke-static {{{regs}}}, "
+            "Lcom/onyx/port/WatermarkPreviewOverlay;->renderPreviewBitmap("
+            "Ljava/lang/Object;Landroid/app/Application;Landroid/graphics/Bitmap;"
+            "Ljava/lang/Object;I)Landroid/graphics/Bitmap;"
+        )
+        new_t = t[: m_call.start()] + new_invoke + t[m_call.end() :]
+        ws.write(cand, new_t)
+        render_hooked = True
+        notes.append(f"render={cand.relative_to(ws.root)}")
+        break
+
+    if not render_hooked:
+        return False, "FragmentWatermarkPreview render callable not found"
+
+    return True, ", ".join(notes)
+
+
 # ---------------------------------------------------------------------------
 # Main runner
 # ---------------------------------------------------------------------------
@@ -2838,6 +3128,7 @@ PATCH_FUNCS = {
     "compat_enable_front_pro_mode": patch_compat_enable_front_pro_mode,
     "compat_pro_video_lut_without_log": patch_compat_pro_video_lut_without_log,
     "compat_pro_2x_isz_pill": patch_compat_pro_2x_isz_pill,
+    "compat_m3e_adaptive_icon": patch_compat_m3e_adaptive_icon,
     "leitz_force_lcc_theme": patch_leitz_force_lcc_theme,
     "leica_cloud_filter_device": patch_leica_cloud_filter_device,
     "leica_cloud_filter_custom_json": patch_leica_cloud_filter_custom_json,
@@ -2847,6 +3138,7 @@ PATCH_FUNCS = {
     "watermark_fix_missing_poco_logos": patch_watermark_fix_missing_poco_logos,
     "watermark_fix_gallery_lag": patch_watermark_fix_gallery_lag,
     "watermark_brand_switcher_menu": patch_watermark_brand_switcher_menu,
+    "watermark_live_preview_button": patch_watermark_live_preview_button,
 }
 
 
