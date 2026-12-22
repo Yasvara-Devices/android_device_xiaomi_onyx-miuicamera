@@ -15,13 +15,19 @@
     "compat_google_photos_gallery": true,
     "compat_fresh_thumbnail": true,
     "compat_leica_limited_toast": true,
+    "compat_unlock_track_focus": true,
     "compat_fix_50mp_blob_buffer": true,
     "compat_fix_ultrahdr_when_hdr_off": true,
     "compat_disable_telemetry_and_push": true,
     "compat_enable_front_pro_mode": true,
     "compat_pro_video_lut_without_log": true,
     "compat_pro_2x_isz_pill": true,
-    "compat_m3e_adaptive_icon": true
+    "compat_m3e_adaptive_icon": true,
+    "compat_fix_dual_video_4k_front": true,
+    "compat_unlock_dual_video_4k60": true,
+    "compat_fix_fastshot_camera_id": true,
+    "compat_fix_leica_essential_lut": true,
+    "compat_fix_portrait_style_npe": true
   },
   "leica_leitzphone_patches": {
     "leitz_force_lcc_theme": true,
@@ -231,6 +237,12 @@
       "type": "bool",
       "value": true,
       "desc": "Enable SuperNight fast preview thumbnail & faster shot-to-shot recovery (p2)"
+    },
+    "ultrapixel_digital_zoom": {
+      "enabled": true,
+      "type": "bool",
+      "value": true,
+      "desc": "Enable digital zoom in 50MP Ultra HD mode (bypasses 'Zoom doesn't work in 50MP Ultra HD mode')"
     }
   }
 }

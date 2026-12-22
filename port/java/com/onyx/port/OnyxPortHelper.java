@@ -240,13 +240,22 @@ public final class OnyxPortHelper {
     public static float[] extendRatios(float[] base) {
         if (base == null) return null;
         boolean hasUw = false;
+        boolean hasMain = false;
         for (float v : base) {
-            if (v <= 0.6f) {
-                hasUw = true;
-                break;
-            }
+            if (v <= 0.7f) hasUw = true;
+            if (Math.abs(v - 1.0f) < 0.05f) hasMain = true;
         }
-        if (!hasUw) return base;
+
+        float minZ = 0f;
+        float maxZ = 0f;
+        Range<Float> rng = sessionZoomRange();
+        if (rng != null) {
+            minZ = rng.getLower();
+            maxZ = rng.getUpper();
+        }
+        // Extend SAT modes (hasUw) AND rear non-SAT high-zoom modes like 4K60 Video (hasMain && maxZ >= 3.0f),
+        // while leaving front camera (maxZ <= 2.0f) untouched.
+        if (!hasUw && !(hasMain && maxZ >= 3.0f)) return base;
 
         SharedPreferences p = getPrefs();
         boolean enabled = (p == null) || p.getBoolean("extra_buttons", true);
@@ -256,13 +265,6 @@ public final class OnyxPortHelper {
         String[] parts = csv.split(",");
         if (parts.length == 0) return base;
 
-        float minZ = 0f;
-        float maxZ = 0f;
-        Range<Float> rng = sessionZoomRange();
-        if (rng != null) {
-            minZ = rng.getLower();
-            maxZ = rng.getUpper();
-        }
         if (maxZ != sLoggedCap) {
             sLoggedCap = maxZ;
             Log.d(TAG, "extendRatios: session zoom max = " + maxZ);
@@ -276,9 +278,16 @@ public final class OnyxPortHelper {
             try {
                 val = Float.parseFloat(raw.trim());
             } catch (NumberFormatException e) {
-                val = 1.0f;
+                continue;
             }
-            if (maxZ == 0f || (val <= maxZ && val >= minZ)) {
+            boolean dup = false;
+            for (int k = 0; k < idx; k++) {
+                if (Math.abs(out[k] - val) < 0.05f) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && (maxZ == 0f || (val <= maxZ && val >= minZ))) {
                 out[idx++] = val;
             }
         }

@@ -1,11 +1,13 @@
 // Copyright (C) 2026 IRedDragonICY
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-NonCommercial-ShareAlike
 
 package com.onyx.port;
 
+import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Application;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -13,18 +15,30 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.RelativeLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.List;
 
 /**
  * Live Watermark Preview top-bar toggle button + native FragmentWatermarkPreview bridge.
@@ -38,6 +52,17 @@ import java.lang.reflect.Method;
 public final class WatermarkPreviewOverlay {
     private static final String TAG = "OnyxWmPreview";
     private static final String BTN_TAG = "onyx_wm_preview_btn";
+    private static final String HUD_PILL_TAG = "onyx_wm_off_hud_pill";
+    public static final int NATIVE_CONFIG_ITEM_ID = 0x1e60; // 7776
+    private static final int EMPTY_SLOT_ID = 0xd8; // 216
+    private static final int WATERMARK_ITEM_ID = 0xdf; // 223
+    private static final int LEICA_STYLE_ITEM_ID = 0xbe; // 190
+    private static final String CLS_TOP_ITEM = "__ONYX_TOP_ITEM_CLS__";
+    private static final String CLS_TOP_BUILDER = "__ONYX_TOP_BUILDER_CLS__";
+    private static final String CLS_TOP_RES_UPDATER = "__ONYX_TOP_RES_UPDATER_CLS__";
+    private static final String CLS_EXTRA_RES_UPDATER = "__ONYX_EXTRA_RES_UPDATER_CLS__";
+    private static final String CLS_TOP_RES = "__ONYX_TOP_RES_CLS__";
+    private static final String CLS_EXTRA_RES = "__ONYX_EXTRA_RES_CLS__";
     private static final String PREF_ENABLED = "pref_port_wm_live_preview";
     private static final String PREF_ALPHA = "pref_port_wm_preview_alpha"; // 0=100%, 1=80%, 2=55%
     private static final int CHROMA_KEY = 0xFFFE01FD;
@@ -49,6 +74,11 @@ public final class WatermarkPreviewOverlay {
     private static WeakReference<Object> sPreviewFragment = new WeakReference<>(null);
     private static WeakReference<View> sPreviewRoot = new WeakReference<>(null);
     private static WeakReference<ImageView> sActiveButton = new WeakReference<>(null);
+    private static WeakReference<ViewGroup> sTopBarLayout = new WeakReference<>(null);
+    private static WeakReference<View> sNativeTopView = new WeakReference<>(null);
+    private static WeakReference<View> sRotationAnchor = new WeakReference<>(null);
+    private static WeakReference<View> sHudPill = new WeakReference<>(null);
+    private static Runnable sHudDismissTask;
     private static String sRefreshMethodName = "ac";
     private static volatile Method sCachedRenderMethod;
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
@@ -434,9 +464,20 @@ public final class WatermarkPreviewOverlay {
     // Top-Bar Toggle Button Attachment & Positioning
     // -------------------------------------------------------------------------
 
+    private static boolean isNativeTopItemConfigured() {
+        return !CLS_TOP_ITEM.startsWith("__ONYX_");
+    }
+
     public static void attach(ViewGroup topBarLayout) {
         if (topBarLayout == null) return;
         try {
+            sTopBarLayout = new WeakReference<>(topBarLayout);
+            if (isNativeTopItemConfigured()) {
+                View stale = topBarLayout.findViewWithTag(BTN_TAG);
+                if (stale != null) detachViewSafe(stale);
+                TimemarkManager.attachHost(topBarLayout);
+                return;
+            }
             View existing = topBarLayout.findViewWithTag(BTN_TAG);
             if (existing instanceof ImageView) {
                 float d = topBarLayout.getResources().getDisplayMetrics().density;
@@ -466,12 +507,21 @@ public final class WatermarkPreviewOverlay {
 
             btn.setOnClickListener(v -> {
                 boolean next = !isEnabled();
+                if (next && !isSystemWatermarkEnabled(ctx)) {
+                    setEnabled(false);
+                    btn.setImageDrawable(new PreviewToggleDrawable(density, isAnyPreviewActive()));
+                    refreshNativePreview();
+                    showWatermarkOffHudPill(topBarLayout, ctx, density);
+                    return;
+                }
+                dismissHudPill(false);
                 setEnabled(next);
                 btn.setImageDrawable(new PreviewToggleDrawable(density, isAnyPreviewActive()));
                 refreshNativePreview();
             });
 
             btn.setOnLongClickListener(v -> {
+                dismissHudPill(false);
                 showQuickOptionsDialog(ctx, density);
                 return true;
             });
@@ -498,6 +548,26 @@ public final class WatermarkPreviewOverlay {
                         return;
                     }
                     reposition.run();
+                }
+            });
+
+            topBarLayout.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+                @Override
+                public boolean onPreDraw() {
+                    if (!topBarLayout.isAttachedToWindow()) {
+                        try {
+                            topBarLayout.getViewTreeObserver().removeOnPreDrawListener(this);
+                        } catch (Throwable ignored) {}
+                        return true;
+                    }
+                    View anchor = sRotationAnchor.get();
+                    if (anchor != null) {
+                        float r = anchor.getRotation();
+                        if (btn.getRotation() != r) {
+                            btn.setRotation(r);
+                        }
+                    }
+                    return true;
                 }
             });
 
@@ -550,18 +620,28 @@ public final class WatermarkPreviewOverlay {
 
             int minOccupiedRightLeft = Integer.MAX_VALUE;
             int anchorCenterY = parentH / 2;
+            View rotAnchor = null;
             if (topBarView instanceof ViewGroup) {
                 ViewGroup tbv = (ViewGroup) topBarView;
                 for (int i = 0; i < tbv.getChildCount(); i++) {
                     View c = tbv.getChildAt(i);
                     if (!isVisuallyOccupiedSlot(c)) continue;
+                    if (rotAnchor == null) rotAnchor = c;
                     int cLeft = tbv.getLeft() + c.getLeft();
                     if (cLeft > parentW * 0.55f) {
                         if (cLeft < minOccupiedRightLeft) {
                             minOccupiedRightLeft = cLeft;
                             anchorCenterY = tbv.getTop() + (c.getTop() + c.getBottom()) / 2;
+                            rotAnchor = c;
                         }
                     }
+                }
+            }
+            if (rotAnchor != null) {
+                sRotationAnchor = new WeakReference<>(rotAnchor);
+                float r = rotAnchor.getRotation();
+                if (btn.getRotation() != r) {
+                    btn.setRotation(r);
                 }
             }
 
@@ -599,6 +679,426 @@ public final class WatermarkPreviewOverlay {
         ImageView btn = sActiveButton.get();
         if (btn != null) {
             btn.setImageDrawable(new PreviewToggleDrawable(density, isAnyPreviewActive()));
+        }
+        View nativeView = sNativeTopView.get();
+        if (nativeView instanceof ImageView) {
+            Context c = nativeView.getContext();
+            int resId = getIconResId(c, isAnyPreviewActive());
+            if (resId != 0) {
+                ((ImageView) nativeView).setImageResource(resId);
+            }
+            nativeView.setActivated(isAnyPreviewActive());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Native TopConfigItem & Top Panel Editor Integration (0x1e60 / 7776)
+    // -------------------------------------------------------------------------
+
+    private static Context getAppContext() {
+        ViewGroup tb = sTopBarLayout.get();
+        if (tb != null && tb.getContext() != null) return tb.getContext();
+        View root = sPreviewRoot.get();
+        if (root != null && root.getContext() != null) return root.getContext();
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Method m = at.getMethod("currentApplication");
+            Object app = m.invoke(null);
+            if (app instanceof Context) return (Context) app;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static int getIconResId(Context ctx, boolean active) {
+        if (ctx == null) return 0;
+        String name = active ? "ic_onyx_wm_preview_on" : "ic_onyx_wm_preview_off";
+        return ctx.getResources().getIdentifier(name, "drawable", ctx.getPackageName());
+    }
+
+    private static int getTitleResId(Context ctx) {
+        if (ctx == null) return 0;
+        return ctx.getResources().getIdentifier("onyx_wm_preview_title", "string", ctx.getPackageName());
+    }
+
+    private static void setFieldSafe(Object target, String name, Object val) {
+        try {
+            Field f = target.getClass().getField(name);
+            f.setAccessible(true);
+            f.set(target, val);
+        } catch (Throwable t) {
+            try {
+                Field f = target.getClass().getDeclaredField(name);
+                f.setAccessible(true);
+                f.set(target, val);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void ensureTopItemInList(List list, int mode) {
+        if (list == null) return;
+        try {
+            Integer id = Integer.valueOf(NATIVE_CONFIG_ITEM_ID);
+            if (list.contains(id)) return;
+            boolean isPhotoLike = (mode == 163 || mode == 167 || mode == 171
+                    || list.contains(Integer.valueOf(WATERMARK_ITEM_ID))
+                    || list.contains(Integer.valueOf(LEICA_STYLE_ITEM_ID)));
+            if (!isPhotoLike) return;
+            insertIntoPreferredSlot(list, id);
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureTopItemInList failed", t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void ensureTopItemInSavedList(List list) {
+        if (list == null || list.size() < 6) return;
+        try {
+            Integer id = Integer.valueOf(NATIVE_CONFIG_ITEM_ID);
+            if (list.contains(id)) return;
+            boolean isPhotoLike = list.contains(Integer.valueOf(WATERMARK_ITEM_ID))
+                    || list.contains(Integer.valueOf(LEICA_STYLE_ITEM_ID));
+            if (!isPhotoLike) return;
+            insertIntoPreferredSlot(list, id);
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureTopItemInSavedList failed", t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void insertIntoPreferredSlot(List list, Integer id) {
+        int[] preferredSlots = new int[] {4, 3, 5};
+        int limit = Math.min(6, list.size());
+        for (int slot : preferredSlots) {
+            if (slot < limit) {
+                Object cur = list.get(slot);
+                if (cur instanceof Integer && ((Integer) cur).intValue() == EMPTY_SLOT_ID) {
+                    list.set(slot, id);
+                    return;
+                }
+            }
+        }
+        // Fallback: if all right slots are occupied, place in Menu so it's visible & draggable in Edit
+        list.add(id);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void addEditComponentDataItem(List mItems) {
+        if (mItems == null) return;
+        try {
+            Context ctx = getAppContext();
+            Class<?> itemCls = Class.forName("com.android.camera.data.data.d");
+            Object item = itemCls.getDeclaredConstructor().newInstance();
+            setFieldSafe(item, "d", -1);
+            setFieldSafe(item, "e", -1);
+            setFieldSafe(item, "f", -1);
+            setFieldSafe(item, "g", -1);
+            setFieldSafe(item, "i", -1);
+            setFieldSafe(item, "k", -1);
+            setFieldSafe(item, "B", 0);
+            setFieldSafe(item, "s", String.valueOf(NATIVE_CONFIG_ITEM_ID));
+            int iconRes = getIconResId(ctx, false);
+            int titleRes = getTitleResId(ctx);
+            setFieldSafe(item, "c", iconRes);
+            setFieldSafe(item, "l", titleRes != 0 ? titleRes : -1);
+            setFieldSafe(item, "j", 0);
+            mItems.add(item);
+        } catch (Throwable t) {
+            Log.e(TAG, "addEditComponentDataItem failed", t);
+        }
+    }
+
+    public static Object createNativeTopConfigItem() {
+        try {
+            ClassLoader cl = WatermarkPreviewOverlay.class.getClassLoader();
+            Class<?> itemCls = Class.forName(CLS_TOP_ITEM, false, cl);
+            Class<?> builderCls = Class.forName(CLS_TOP_BUILDER, false, cl);
+            Class<?> resUpdaterCls = Class.forName(CLS_TOP_RES_UPDATER, false, cl);
+            Class<?> extraResUpdaterCls = Class.forName(CLS_EXTRA_RES_UPDATER, false, cl);
+            Class<?> topResCls = Class.forName(CLS_TOP_RES, false, cl);
+            Class<?> extraResCls = Class.forName(CLS_EXTRA_RES, false, cl);
+
+            Object builder = builderCls.getDeclaredConstructor().newInstance();
+            setFieldSafe(builder, "a", NATIVE_CONFIG_ITEM_ID);
+            setFieldSafe(builder, "b", 0x800005); // Gravity.END
+
+            Object resUpdater = Proxy.newProxyInstance(cl, new Class<?>[] {resUpdaterCls}, new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                    Context ctx = getAppContext();
+                    boolean active = isAnyPreviewActive();
+                    Object res = topResCls.getDeclaredConstructor().newInstance();
+                    setFieldSafe(res, "a", getIconResId(ctx, active));
+                    setFieldSafe(res, "b", new int[2]);
+                    setFieldSafe(res, "c", new String[2]);
+                    setFieldSafe(res, "d", 0);
+                    setFieldSafe(res, "e", 0);
+                    setFieldSafe(res, "f", getTitleResId(ctx));
+                    setFieldSafe(res, "g", "Watermark preview");
+                    setFieldSafe(res, "h", active);
+                    setFieldSafe(res, "i", true);
+                    setFieldSafe(res, "j", 0);
+                    setFieldSafe(res, "k", false);
+                    setFieldSafe(res, "l", true);
+                    setFieldSafe(res, "m", true);
+                    return res;
+                }
+            });
+
+            Object extraResUpdater = Proxy.newProxyInstance(cl, new Class<?>[] {extraResUpdaterCls}, new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                    Context ctx = getAppContext();
+                    boolean active = isAnyPreviewActive();
+                    Object res = extraResCls.getDeclaredConstructor().newInstance();
+                    setFieldSafe(res, "a", 0);
+                    setFieldSafe(res, "b", getIconResId(ctx, active));
+                    setFieldSafe(res, "c", getTitleResId(ctx));
+                    setFieldSafe(res, "d", -1);
+                    setFieldSafe(res, "e", null);
+                    setFieldSafe(res, "f", null);
+                    setFieldSafe(res, "g", active);
+                    setFieldSafe(res, "h", true);
+                    setFieldSafe(res, "i", null);
+                    setFieldSafe(res, "j", false);
+                    setFieldSafe(res, "k", true);
+                    setFieldSafe(res, "l", false);
+                    setFieldSafe(res, "m", true);
+                    return res;
+                }
+            });
+
+            View.OnClickListener clickListener = v -> onNativeTopItemClick(v);
+
+            setFieldSafe(builder, "c", resUpdater);
+            setFieldSafe(builder, "d", extraResUpdater);
+            setFieldSafe(builder, "e", clickListener);
+            setFieldSafe(builder, "f", clickListener);
+
+            return itemCls.getDeclaredConstructor(builderCls).newInstance(builder);
+        } catch (Throwable t) {
+            Log.e(TAG, "createNativeTopConfigItem failed", t);
+            return null;
+        }
+    }
+
+    private static void onNativeTopItemClick(View v) {
+        if (v == null) return;
+        Context ctx = v.getContext();
+        float density = ctx.getResources().getDisplayMetrics().density;
+        sNativeTopView = new WeakReference<>(v);
+
+        // Attach long-press quick menu ONLY on live TopBarView (never in Edit drag-and-drop RecyclerView)
+        if (v.getParent() != null && v.getParent().getClass().getName().contains("TopBarView")) {
+            v.setOnLongClickListener(lv -> {
+                dismissHudPill(false);
+                showQuickOptionsDialog(ctx, density);
+                return true;
+            });
+        }
+
+        boolean next = !isEnabled();
+        if (next && !isSystemWatermarkEnabled(ctx)) {
+            setEnabled(false);
+            refreshButtonIcon(density);
+            refreshNativePreview();
+            ViewGroup anchorBar = sTopBarLayout.get();
+            if (anchorBar == null && v.getParent() instanceof ViewGroup) {
+                anchorBar = (ViewGroup) v.getParent();
+            }
+            showWatermarkOffHudPill(anchorBar, ctx, density);
+            return;
+        }
+        dismissHudPill(false);
+        setEnabled(next);
+        refreshButtonIcon(density);
+        refreshNativePreview();
+    }
+
+    // -------------------------------------------------------------------------
+    // System Watermark Check & Pro-Camera Floating HUD Pill
+    // -------------------------------------------------------------------------
+
+    private static boolean isSystemWatermarkEnabled(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            SharedPreferences wmPrefs = ctx.getSharedPreferences("watermark_setting", Context.MODE_PRIVATE);
+            if (wmPrefs != null && wmPrefs.contains("watermark_enable")) {
+                return wmPrefs.getBoolean("watermark_enable", false);
+            }
+            SharedPreferences livePrefs = ctx.getSharedPreferences("camera_settings_live", Context.MODE_PRIVATE);
+            if (livePrefs != null && livePrefs.contains("pref_watermark_switch_key")) {
+                try {
+                    String val = livePrefs.getString("pref_watermark_switch_key", null);
+                    if (val != null) {
+                        return "true".equalsIgnoreCase(val) || "1".equals(val);
+                    }
+                } catch (ClassCastException ignored) {
+                    return livePrefs.getBoolean("pref_watermark_switch_key", false);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "isSystemWatermarkEnabled check failed", t);
+        }
+        return false;
+    }
+
+    private static void dismissHudPill(boolean animate) {
+        if (sHudDismissTask != null) {
+            sMainHandler.removeCallbacks(sHudDismissTask);
+            sHudDismissTask = null;
+        }
+        final View existing = sHudPill.get();
+        sHudPill = new WeakReference<>(null);
+        if (existing == null) return;
+        existing.animate().cancel();
+        if (animate && existing.isAttachedToWindow()) {
+            final float shift = -4f * existing.getResources().getDisplayMetrics().density;
+            existing.animate()
+                    .alpha(0f)
+                    .translationY(shift)
+                    .setDuration(180L)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .withEndAction(() -> detachViewSafe(existing))
+                    .start();
+        } else {
+            detachViewSafe(existing);
+        }
+    }
+
+    private static void detachViewSafe(View v) {
+        try {
+            if (v != null && v.getParent() instanceof ViewGroup) {
+                ((ViewGroup) v.getParent()).removeView(v);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void showWatermarkOffHudPill(ViewGroup topBarLayout, Context ctx, float density) {
+        try {
+            dismissHudPill(false);
+            if (topBarLayout == null || ctx == null) return;
+
+            View rootView = topBarLayout.getRootView();
+            if (rootView == null) return;
+            View content = rootView.findViewById(android.R.id.content);
+            ViewGroup host = (content instanceof FrameLayout)
+                    ? (FrameLayout) content
+                    : (rootView instanceof ViewGroup ? (ViewGroup) rootView : null);
+            if (host == null) return;
+
+            View stale = host.findViewWithTag(HUD_PILL_TAG);
+            if (stale != null) detachViewSafe(stale);
+
+            int[] barLoc = new int[2];
+            int[] hostLoc = new int[2];
+            topBarLayout.getLocationInWindow(barLoc);
+            host.getLocationInWindow(hostLoc);
+            int topMargin = (barLoc[1] - hostLoc[1]) + topBarLayout.getHeight() + Math.round(8f * density);
+            int minMargin = Math.round(48f * density);
+            int maxMargin = Math.round(220f * density);
+            if (topMargin < minMargin || topMargin > maxMargin) {
+                topMargin = Math.round(76f * density);
+            }
+
+            LinearLayout pill = new LinearLayout(ctx);
+            pill.setTag(HUD_PILL_TAG);
+            pill.setOrientation(LinearLayout.HORIZONTAL);
+            pill.setGravity(Gravity.CENTER_VERTICAL);
+            pill.setClickable(true);
+            pill.setFocusable(false);
+            pill.setElevation(4f * density);
+
+            int padH = Math.round(14f * density);
+            int padV = Math.round(8f * density);
+            pill.setPadding(padH, padV, padH, padV);
+
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.RECTANGLE);
+            bg.setCornerRadius(999f * density);
+            bg.setColor(0xCC141414);
+            bg.setStroke(Math.max(1, Math.round(0.75f * density)), 0x33FFFFFF);
+            pill.setBackground(bg);
+
+            // Message
+            TextView msg = new TextView(ctx);
+            msg.setText("Watermark is off");
+            msg.setTextColor(0xF2FFFFFF);
+            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            msg.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            msg.setSingleLine(true);
+            msg.setIncludeFontPadding(false);
+            pill.addView(msg);
+
+            // Thin hairline divider
+            View divider = new View(ctx);
+            LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                    Math.max(1, Math.round(1f * density)),
+                    Math.round(12f * density));
+            int divMargin = Math.round(10f * density);
+            divLp.setMargins(divMargin, 0, divMargin, 0);
+            divider.setLayoutParams(divLp);
+            divider.setBackgroundColor(0x38FFFFFF);
+            pill.addView(divider);
+
+            // Action label
+            TextView action = new TextView(ctx);
+            action.setText("Enable");
+            action.setTextColor(0xFFFFCE1B);
+            action.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            action.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            action.setSingleLine(true);
+            action.setIncludeFontPadding(false);
+            pill.addView(action);
+
+            pill.setOnClickListener(v -> {
+                dismissHudPill(false);
+                enableLastWatermarkAndPreview(ctx, density);
+            });
+
+            FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+            pillLp.topMargin = topMargin;
+            pill.setLayoutParams(pillLp);
+
+            pill.setAlpha(0f);
+            pill.setTranslationY(-6f * density);
+            host.addView(pill);
+            sHudPill = new WeakReference<>(pill);
+
+            pill.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(180L)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+
+            sHudDismissTask = () -> dismissHudPill(true);
+            sMainHandler.postDelayed(sHudDismissTask, 3200L);
+        } catch (Throwable t) {
+            Log.e(TAG, "showWatermarkOffHudPill failed", t);
+        }
+    }
+
+    private static void enableLastWatermarkAndPreview(Context ctx, float density) {
+        if (ctx == null) return;
+        try {
+            SharedPreferences wmPrefs = ctx.getSharedPreferences("watermark_setting", Context.MODE_PRIVATE);
+            if (wmPrefs != null) {
+                wmPrefs.edit().putBoolean("watermark_enable", true).commit();
+            }
+            SharedPreferences livePrefs = ctx.getSharedPreferences("camera_settings_live", Context.MODE_PRIVATE);
+            if (livePrefs != null) {
+                livePrefs.edit().putString("pref_watermark_switch_key", "true").apply();
+            }
+            setEnabled(true);
+            refreshButtonIcon(density);
+            refreshNativePreview();
+            sMainHandler.postDelayed(WatermarkPreviewOverlay::refreshNativePreview, 120L);
+        } catch (Throwable t) {
+            Log.w(TAG, "enableLastWatermarkAndPreview failed", t);
         }
     }
 

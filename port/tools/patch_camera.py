@@ -280,7 +280,7 @@ def patch_compat_enable_live_photo(ws: SmaliWorkspace):
     set ro.product.camera.livephoto.support=3 (bit0=CN, bit1=Global, bit2=0 no RAM reflection).
     Changes MiLivePhotoUtils fallback default from "0" to "3" while still respecting explicit props.
     """
-    hits = ws.find_files_containing('"ro.product.camera.livephoto.support"', '"MiLivePhotoUtils"')
+    hits = ws.find_files_containing('"ro.product.camera.livephoto.support"')
     for p in hits:
         txt = ws.read(p)
         pat = re.compile(
@@ -485,7 +485,7 @@ def patch_compat_fresh_thumbnail(ws: SmaliWorkspace):
             return True, f"Already patched in {p.relative_to(ws.root)}"
         # Find the Bundle.putInt for android:query-arg-limit right before ContentResolver.query
         pat = re.compile(
-            r'(invoke-virtual \{(v\d+), (v\d+), (v\d+)\}, Landroid/os/Bundle;->putInt\(Ljava/lang/String;I\)V)(\s+invoke-virtual \{[^}]+\}, Landroid/content/ContentResolver;->query\()'
+            r'(invoke-virtual \{(v\d+), (v\d+), (v\d+)\}, Landroid/os/(?:Base)?Bundle;->putInt\(Ljava/lang/String;I\)V)(\s+invoke-virtual \{[^}]+\}, Landroid/content/ContentResolver;->query\()'
         )
         # Only patch the one inside the method that has "android:query-arg-limit"
         for mm in re.finditer(r"\.method[^\n]+\n(.*?)\.end method", txt, re.S):
@@ -500,7 +500,7 @@ def patch_compat_fresh_thumbnail(ws: SmaliWorkspace):
             inject = (
                 f"{m.group(1)}\n\n"
                 f'    const-string {key_reg}, "android:query-arg-match-pending"\n\n'
-                f"    invoke-virtual {{{bundle_reg}, {key_reg}, {val_reg}}}, Landroid/os/Bundle;->putInt(Ljava/lang/String;I)V"
+                f"    invoke-virtual {{{bundle_reg}, {key_reg}, {val_reg}}}, Landroid/os/BaseBundle;->putInt(Ljava/lang/String;I)V"
                 f"{m.group(5)}"
             )
             new_body = body[: m.start()] + inject + body[m.end() :]
@@ -528,7 +528,7 @@ def patch_compat_leica_limited_toast(ws: SmaliWorkspace):
                 continue
             txt = ws.read(p)
             pat = re.compile(
-                rf"(\s*const [pv]\d+, {re.escape(hex_id)}\s+invoke-static \{{[^}}]+\}}, L[^;]+;->\w+\(Landroid/(?:content/Context|app/Activity);I(?:Z)?\)V)"
+                rf"(\s*const [pv]\d+, {re.escape(hex_id)}\s+invoke-static \{{[^}}]+\}}, L[^;]+;->\w+\((?:Landroid/(?:content/Context|app/Activity);I(?:Z)?|ILandroid/(?:content/Context|app/Activity);(?:Z)?)\)V)"
             )
             if pat.search(txt):
                 ws.write(p, pat.sub("\n    nop", txt))
@@ -536,6 +536,40 @@ def patch_compat_leica_limited_toast(ws: SmaliWorkspace):
     if patched:
         return True, f"Suppressed toast(s): {', '.join(patched)}"
     return True, f"No active toast caller for {[h for _, h in targets]} in this build (clean)"
+
+
+def patch_compat_unlock_track_focus(ws: SmaliWorkspace):
+    """Unlock Motion Tracking Focus across all video resolutions & frame rates (e.g. 4K/60fps, 1080p/60fps)."""
+    hits = ws.find_files_containing('"ComponentConfigTrackFocus"', 'isTrackAFQualityDefined')
+    if not hits:
+        hits = ws.find_files_containing('"ComponentConfigTrackFocus"', 'QUALITY_SUPPORTED is not defined')
+    if not hits:
+        return False, "Could not locate ComponentConfigTrackFocus"
+    target = hits[0]
+    txt = ws.read(target)
+    details = []
+
+    # 1. Stub isTrackAFQualityDefined(int)Z -> return 0 (false = quality/FPS IS supported, no mutex/auto-disable)
+    mpat = re.compile(
+        r'(\.method public final (\w+)\(I\)Z\n)(.*?)(isTrackAFQualityDefined|QUALITY_SUPPORTED is not defined)(.*?)(\.end method)',
+        re.S,
+    )
+    m = mpat.search(txt)
+    if not m:
+        return False, f"Could not find isTrackAFQualityDefined(I)Z in {target.relative_to(ws.root)}"
+    stub = "    .locals 1\n\n    const/4 v0, 0x0\n\n    return v0\n"
+    txt = txt[: m.start()] + m.group(1) + stub + m.group(6) + txt[m.end() :]
+    details.append(f"{target.relative_to(ws.root)}->{m.group(2)}(I)Z=false")
+
+    # 2. Also relax >= 60fps TrueColour/Pro Video mutex inside Q() if present
+    fps_pat = re.compile(r'(const/16 v\d+, 0x3c\s+if-lt [pv]\d+, v\d+, (:cond_\w+))')
+    fm = fps_pat.search(txt)
+    if fm:
+        txt = txt[: fm.start()] + f"goto {fm.group(2)}" + txt[fm.end() :]
+        details.append(f"relaxed>=60fps({fm.group(2)})")
+
+    ws.write(target, txt)
+    return True, f"Unlocked Motion Tracking Focus quality/FPS gates: {', '.join(details)}"
 
 
 # ---------------------------------------------------------------------------
@@ -1145,7 +1179,7 @@ def _discover_port_helper_symbols(ws: SmaliWorkspace) -> dict:
         raise RuntimeError("Could not locate TaskDataStorageWriter class")
     sw_txt = ws.read(sw_hits[0])
     mc_sw = re.search(r"^\.class[^\n]+(L[^;\s]+;)", sw_txt, re.M)
-    mm_sw = re.search(r"^\.method public final (\w+)\(Ljava/io/OutputStream;\)V\s*$", sw_txt, re.M)
+    mm_sw = re.search(r"^\.method public (?:final )?(\w+)\(Ljava/io/OutputStream;\)V\s*$", sw_txt, re.M)
     if not (mc_sw and mm_sw):
         raise RuntimeError("Could not resolve TaskDataStorageWriter.writeTo(OutputStream)")
     syms["sw_path"] = sw_hits[0]
@@ -1327,18 +1361,19 @@ def patch_compat_fix_ultrahdr_when_hdr_off(ws: SmaliWorkspace):
     sw_m = s["sw_write_m"]
     sw_orig = s["sw_orig_m"]
     if "OnyxPortHelper;->writeFilteredStream" not in sw_txt:
-        decl = f".method public final {sw_m}(Ljava/io/OutputStream;)V"
-        if decl not in sw_txt:
-            return False, f"{decl} not found in {sw_p.name}"
+        m_decl = re.search(rf"^(\.method public (?:final )?{re.escape(sw_m)}\(Ljava/io/OutputStream;\)V)\s*$", sw_txt, re.M)
+        if not m_decl:
+            return False, f"public [final] {sw_m}(Ljava/io/OutputStream;)V not found in {sw_p.name}"
+        orig_decl = m_decl.group(1)
         trampoline = (
-            f".method public final {sw_m}(Ljava/io/OutputStream;)V\n"
+            f"{orig_decl}\n"
             f"    .locals 0\n\n"
             f"    invoke-static {{p0, p1}}, Lcom/onyx/port/OnyxPortHelper;->writeFilteredStream({sw_cls}Ljava/io/OutputStream;)V\n\n"
             f"    return-void\n"
             f".end method\n\n"
             f".method public final {sw_orig}(Ljava/io/OutputStream;)V"
         )
-        sw_txt = sw_txt.replace(decl, trampoline, 1)
+        sw_txt = sw_txt[:m_decl.start()] + trampoline + sw_txt[m_decl.end():]
         ws.write(sw_p, sw_txt)
     notes.append(f"{sw_p.stem}.{sw_m}")
 
@@ -1519,8 +1554,12 @@ def patch_smooth_zoom_menu_and_default(ws: SmaliWorkspace):
             notes.append(f"{vp.stem}.applyDuration")
             break
 
-    # 6. Hook I4/Y -> collapseInRecord(Z) right before `iput-boolean vX, p1, ...;->d:Z ; return-void`
-    i4y_hits = ws.find_files_containing('"isMotionSupportZoomPanel"')
+    # 6. Hook ZoomPanel helper (H4/q0 in Mi18 6.8, I4/Y in Nezha 6.7) -> collapseInRecord(Z)
+    #    Hooks BOTH preview/recording setup methods so non-SAT modes (e.g. 4K60 Video) and active
+    #    recording never collapse the zoom bar down to a single 1x button!
+    i4y_hits = ws.find_files_containing('"setupByRecordingState(): supportRecordingZoom = "')
+    if not i4y_hits:
+        i4y_hits = ws.find_files_containing('"isMotionSupportZoomPanel"')
     if i4y_hits:
         yp = i4y_hits[0]
         ytxt = ws.read(yp)
@@ -1528,31 +1567,40 @@ def patch_smooth_zoom_menu_and_default(ws: SmaliWorkspace):
             pat_cir = re.compile(
                 r"(iput-boolean v\d+, p1, (L[^;]+;)->b:Z\s+:\w+\s+)(iput-boolean v\d+, p1, \2->d:Z\s+return-void)"
             )
-            my = pat_cir.search(ytxt)
-            if my:
-                holder = my.group(2)
-                inject_cir = (
-                    f"{my.group(1)}"
+            cir_count = 0
+            def _repl_cir(m):
+                nonlocal cir_count
+                cir_count += 1
+                holder = m.group(2)
+                return (
+                    f"{m.group(1)}"
                     f"iget-boolean p0, p1, {holder}->b:Z\n\n"
                     f"    invoke-static {{p0}}, Lcom/onyx/port/OnyxPortHelper;->collapseInRecord(Z)Z\n\n"
                     f"    move-result p0\n\n"
                     f"    iput-boolean p0, p1, {holder}->b:Z\n\n"
-                    f"    {my.group(3)}"
+                    f"    {m.group(3)}"
                 )
-                ws.write(yp, ytxt[: my.start()] + inject_cir + ytxt[my.end() :])
-                notes.append(f"{yp.stem}.collapseInRecord")
+            ytxt_new = pat_cir.sub(_repl_cir, ytxt)
+            if cir_count > 0:
+                ws.write(yp, ytxt_new)
+                notes.append(f"{yp.stem}.collapseInRecord(x{cir_count})")
 
-    # 7. Hook com/android/camera/data/data/j.smali -> extendRatios([F)[F
-    dj_p = next((p for p in ws.smali_files if str(p).endswith("/com/android/camera/data/data/j.smali")), None)
-    if dj_p:
+    # 7. Hook com/android/camera/data/data/(j|k|...).smali -> extendRatios([F)[F
+    dj_candidates = [
+        p for p in ws.smali_files
+        if "/com/android/camera/data/data/" in str(p)
+        and re.search(r"\.method[^\n]*\)\[F[\s\S]*?\.packed-switch 0xa1", ws.read(p))
+    ]
+    if dj_candidates:
+        dj_p = dj_candidates[0]
         dj_txt = ws.read(dj_p)
         if "OnyxPortHelper;->extendRatios" not in dj_txt:
             pat_er = re.compile(
-                r"(new-array p0, p0, \[F[\s\S]{0,260}?aput v\d+, p0, v\d+[\s\S]{0,80}?:\w+\s+)(return-object p0\s+nop\s+:pswitch_data_0\s+\.packed-switch 0xa1)"
+                r"(aput v\d+, p0, v\d+[\s\S]{0,120}?:\w+\s+)(return-object p0\s+(?:nop\s+)?:pswitch_data_0\s+\.packed-switch 0xa1)"
             )
             me = pat_er.search(dj_txt)
             if not me:
-                return False, "Could not locate extendRatios site in data/j.smali"
+                return False, f"Could not locate extendRatios site in {dj_p.name}"
             inject_er = (
                 f"{me.group(1)}"
                 "invoke-static {p0}, Lcom/onyx/port/OnyxPortHelper;->extendRatios([F)[F\n\n"
@@ -1560,7 +1608,7 @@ def patch_smooth_zoom_menu_and_default(ws: SmaliWorkspace):
                 f"    {me.group(2)}"
             )
             ws.write(dj_p, dj_txt[: me.start()] + inject_er + dj_txt[me.end() :])
-            notes.append("data/j.extendRatios")
+            notes.append(f"data/{dj_p.stem}.extendRatios")
 
     # 8. Hook com/android/camera/data/data/o.smali (pref_camera_target_zoom_key setter) -> filterTargetZoom(F)F
     tz_hits = ws.find_files_containing('"pref_camera_target_zoom_key"')
@@ -1852,28 +1900,40 @@ def patch_watermark_brand_switcher_menu(ws: SmaliWorkspace):
     ws.write(wgf, wgf_txt)
     notes.append("WmGalleryFragment menu")
 
-    # 4. Hook WatermarkItem sendDataToMivi (com/xiaomi/cam/watermark/a.m0) right before MiSys copy LRg/r;->c(v4, v2, p0)
+    # 4. Hook WatermarkItem sendDataToMivi (com/xiaomi/cam/watermark/a.m0/o0) right before MiSys copy
     wma = next(p for p in ws.smali_files if str(p).endswith("/com/xiaomi/cam/watermark/a.smali"))
     wma_txt = ws.read(wma)
     if "OnyxPortHelper;->prepareMiviBrandLogos" not in wma_txt:
-        pat_mivi = re.compile(
+        pat_mivi_3 = re.compile(
             r"(iget-boolean (p0|[pv]\d+), p0, Lcom/xiaomi/cam/watermark/a;->\w+:Z\s+)(invoke-static \{(v\d+), (v\d+), \2\}, L[^;]+;->\w+\(Ljava/nio/file/Path;Ljava/nio/file/Path;Z\)V)"
         )
-        m = pat_mivi.search(wma_txt)
-        if not m:
-            return False, "Could not locate MiSys copy call in com/xiaomi/cam/watermark/a.smali"
-        force_reg = m.group(2)
-        src_reg = m.group(4)
-        # v9 is dead right here (used earlier for "wmDirName" string check); reuse v9 safely!
-        inject = (
-            f"{m.group(1)}"
-            f"invoke-static {{{src_reg}}}, Lcom/onyx/port/OnyxPortHelper;->prepareMiviBrandLogos(Ljava/nio/file/Path;)Z\n\n"
-            f"    move-result v9\n\n"
-            f"    or-int/2addr {force_reg}, v9\n\n"
-            f"    {m.group(3)}"
+        pat_mivi_2 = re.compile(
+            r"(invoke-static \{(v\d+), (v\d+)\}, L[^;]+;->\w+\(Ljava/nio/file/Path;Ljava/nio/file/Path;\)V)(\s+invoke-static \{\}, Ljava/lang/System;->currentTimeMillis\(\)J)"
         )
-        ws.write(wma, wma_txt[: m.start()] + inject + wma_txt[m.end() :])
-        notes.append("watermark/a MIVI logo sync")
+        m3 = pat_mivi_3.search(wma_txt)
+        m2 = pat_mivi_2.search(wma_txt) if not m3 else None
+        if m3:
+            force_reg = m3.group(2)
+            src_reg = m3.group(4)
+            inject = (
+                f"{m3.group(1)}"
+                f"invoke-static {{{src_reg}}}, Lcom/onyx/port/OnyxPortHelper;->prepareMiviBrandLogos(Ljava/nio/file/Path;)Z\n\n"
+                f"    move-result v9\n\n"
+                f"    or-int/2addr {force_reg}, v9\n\n"
+                f"    {m3.group(3)}"
+            )
+            ws.write(wma, wma_txt[: m3.start()] + inject + wma_txt[m3.end() :])
+            notes.append("watermark/a MIVI logo sync (3-arg)")
+        elif m2:
+            src_reg = m2.group(2)
+            inject = (
+                f"invoke-static {{{src_reg}}}, Lcom/onyx/port/OnyxPortHelper;->prepareMiviBrandLogos(Ljava/nio/file/Path;)Z\n\n"
+                f"    {m2.group(1)}{m2.group(4)}"
+            )
+            ws.write(wma, wma_txt[: m2.start()] + inject + wma_txt[m2.end() :])
+            notes.append("watermark/a MIVI logo sync (2-arg)")
+        else:
+            return False, "Could not locate MiSys copy call in com/xiaomi/cam/watermark/a.smali"
 
     # 5. Add null-guard in WmGalleryPreference 1s clock runnable (ld/s.run) so getWaterMarkGroups()==null can never NPE
     tick_hits = ws.find_files_containing(
@@ -1946,13 +2006,19 @@ def resolve_feature_method(ws: SmaliWorkspace, feat_key: str):
 
     if feat_key == "high_dynamic_color_filter":
         c = from_jacoco("isSupportHighDynamicColorRepFromFilter", "()Z")
-        return c[0] if c else None
+        if c:
+            return c[0]
+        w_c = [sig for kind, sig in sorted(ws.jacoco_map.get("isSupportHighDynamicColorRepFromFilter", set())) if kind == "W" and sig.endswith("()Z")]
+        return ("W", w_c[0]) if w_c else None
 
     if feat_key == "support_legendary_mode":
         c = from_jacoco("isSupportLegendaryMode", "()Z")
         if not c:
             c = ws.find_common_call_near_anchor('"support Legenda Mode"', "()Z", window=600)
-        return c[0] if c else None
+        if c:
+            return c[0]
+        w_c = [sig for kind, sig in sorted(ws.jacoco_map.get("isSupportLegendaryMode", set())) if kind == "W" and sig.endswith("()Z")]
+        return ("W", w_c[0]) if w_c else None
 
     if feat_key == "legend_guide_and_capture_prefs":
         rid = ws.r_string.get("camera_guide_legend_module_title")
@@ -1972,7 +2038,6 @@ def resolve_feature_method(ws: SmaliWorkspace, feat_key: str):
         return c[0] if c else None
 
     if feat_key in ("smooth_zoom_bar_v2_a", "smooth_zoom_bar_v2_b"):
-        # Find Te/b method calling 3 bool methods on Common where 2 are nezha-only (B2, S8) and 1 is true (R8)
         wtxt = ws.read(ws.wrapper_path)
         for m in re.finditer(r"\.method public final (\w+)\(\)Z\n(.*?)\.end method", wtxt, re.S):
             body = m.group(2)
@@ -1982,10 +2047,18 @@ def resolve_feature_method(ws: SmaliWorkspace, feat_key: str):
                 nezha_only = [cm for cm in uniq if ws.is_nezha_only_bool(cm)]
                 if len(nezha_only) == 2:
                     return nezha_only[0] if feat_key.endswith("_a") else nezha_only[1]
+        if feat_key == "smooth_zoom_bar_v2_b":
+            for pv_p in ws.find_files_containing("ProVideoModuleEntry;"):
+                if pv_p.name == "ProVideoModuleEntry.smali":
+                    mp = re.search(r"\.method public support\(\)Z[\s\S]*?" + re.escape(ws.wrapper_cls) + r"->(\w+\(\)Z)", ws.read(pv_p))
+                    if mp:
+                        return ("W", mp.group(1))
         return None
 
     if feat_key == "zoom_manager_flagship":
         c = ws.find_common_call_near_anchor('"setMfnr to "', "()Z", file_hint="StreetModule", window=1200, nezha_only=True)
+        if not c:
+            c = ws.find_common_call_near_anchor('"setMfnr to "', "()Z", file_hint="StreetModule", window=1200, nezha_only=False)
         return c[0] if c else None
 
     if feat_key in ("equip_street_support_a", "equip_street_support_b"):
@@ -2005,14 +2078,20 @@ def resolve_feature_method(ws: SmaliWorkspace, feat_key: str):
 
     if feat_key == "pro_video_custom_lut":
         c = ws.find_common_call_near_anchor('"lut_film_warm"', "()Z", window=2000, nezha_only=True)
+        if not c:
+            c = ws.find_common_call_near_anchor('"lut_film_warm"', "()Z", window=2000, nezha_only=False)
         return c[0] if c else None
 
     if feat_key == "pro_video_waveform_histogram":
         c = ws.find_common_call_near_anchor('"pref_camera_pro_video_waveform_graph"', "()Z", window=1200, nezha_only=True)
+        if not c:
+            c = ws.find_common_call_near_anchor('"pref_camera_pro_video_waveform_graph"', "()Z", window=1200, nezha_only=False)
         return c[0] if c else None
 
     if feat_key == "movie_frame_239":
         c = ws.find_common_call_near_anchor('"2.39x1_new"', "()Z", window=1200, nezha_only=True)
+        if not c:
+            c = ws.find_common_call_near_anchor('"2.39x1_new"', "()Z", window=1200, nezha_only=False)
         wm_m = resolve_feature_method(ws, "leica_watermark_support")
         for x in c:
             if x != wm_m:
@@ -2037,10 +2116,14 @@ def resolve_feature_method(ws: SmaliWorkspace, feat_key: str):
 
     if feat_key == "dual_video_mode":
         c = ws.find_common_call_near_anchor("DualCamModuleEntry;", "()Z", file_hint="DualCamModuleEntry", window=4000, nezha_only=True)
+        if not c:
+            c = ws.find_common_call_near_anchor("DualCamModuleEntry;", "()Z", file_hint="DualCamModuleEntry", window=4000, nezha_only=False)
         return c[0] if c else None
 
     if feat_key == "custom_tint_color":
         c = ws.find_common_call_near_anchor('"pref_tint_color"', "()Z", window=2000, nezha_only=True)
+        if not c:
+            c = ws.find_common_call_near_anchor('"pref_tint_color"', "()Z", window=2000, nezha_only=False)
         return c[0] if c else None
 
     if feat_key == "ultrapixel_capture_duration":
@@ -2049,7 +2132,19 @@ def resolve_feature_method(ws: SmaliWorkspace, feat_key: str):
 
     if feat_key == "motion_capture_status":
         c = ws.find_common_call_near_anchor('"pref_motion_capture_status"', "()Z", window=1200, nezha_only=True)
-        return c[0] if c else None
+        if not c:
+            c = ws.find_common_call_near_anchor('"pref_motion_capture_status"', "()Z", window=1200, nezha_only=False)
+        if c:
+            return c[0]
+        # Single-device APK: R8 inlines Common->g3()Z directly as `instance-of vX, vX, L<Device>;`
+        for mp in ws.find_files_containing('"pref_motion_capture_status"'):
+            mt = ws.read(mp)
+            idx = mt.find('"pref_motion_capture_status"')
+            pre = mt[max(0, idx - 600) : idx]
+            mi = re.search(r"instance-of v\d+, v\d+, (L[^;]+;)", pre)
+            if mi:
+                return ("ALREADY_ON", f"inlined instance-of {mi.group(1)} in {mp.relative_to(ws.root)}")
+        return None
 
     if feat_key == "super_jpeg_quality":
         c = ws.find_common_call_near_anchor('"pref_camera_video_mode_live_photo_state"', "()Z", window=2500, nezha_only=True)
@@ -2102,7 +2197,7 @@ def resolve_feature_method(ws: SmaliWorkspace, feat_key: str):
         for p in ws.find_files_containing('"pref_camera_ultra_wide_ldc_key"'):
             ftxt = ws.read(p)
             m = re.search(
-                r"Lcom/android/camera/fragment/settings/g;->b:Z[\s\S]{0,250}?"
+                r"Lcom/android/camera/fragment/settings/\w+;->b:Z[\s\S]{0,250}?"
                 + re.escape(ws.common_obf)
                 + r"->(\w+\(\)Z)",
                 ftxt,
@@ -2117,9 +2212,23 @@ def resolve_feature_method(ws: SmaliWorkspace, feat_key: str):
                 continue
             ftxt = ws.read(p)
             m = re.search(
-                r"Lv2/T;->T\(\)Z[\s\S]{0,250}?"
+                r"L[a-zA-Z]\d+/[A-Za-z0-9]+;->\w+\(\)Z[\s\S]{0,250}?"
                 + re.escape(ws.common_obf)
                 + r"->(\w+\(\)Z)",
+                ftxt,
+            )
+            if m:
+                return m.group(1)
+        return None
+
+    if feat_key == "ultrapixel_digital_zoom":
+        for p in ws.find_files_containing("UltraPixel: digital zoom, disable SR"):
+            if "Camera2Module" not in p.name:
+                continue
+            ftxt = ws.read(p)
+            m = re.search(
+                re.escape(ws.common_obf)
+                + r"->(\w+\(\)Z)[\s\S]{0,180}?\"UltraPixel: digital zoom, disable SR\"",
                 ftxt,
             )
             if m:
@@ -2185,8 +2294,45 @@ def apply_onyx_feature_overrides(ws: SmaliWorkspace, overrides: dict):
     """
     onyx_path = ws.dec_to_path.get("com.mi.device.Onyx")
     common_path = ws.dec_to_path.get("com.mi.device.common.Common")
+    target_name = "Onyx"
     if not onyx_path:
-        raise RuntimeError("com.mi.device.Onyx not found in APK!")
+        cands = [
+            (dec, p)
+            for dec, p in sorted(ws.dec_to_path.items())
+            if dec.startswith("com.mi.device.")
+            and ".common." not in dec
+            and ".others." not in dec
+            and not dec.split(".")[-1].startswith("Common")
+        ]
+        if not cands:
+            raise RuntimeError("com.mi.device.Onyx (and no fallback device class) found in APK!")
+        dec_fb, onyx_path = cands[0]
+        target_name = f"{dec_fb.split('.')[-1]}(fallback)"
+        # Also patch the device-class loader (:catch_0) so single-device APKs
+        # instantiate our fallback device class instead of bare Common and set
+        # the APK-incompatible flag to Boolean.FALSE (prevents "camera version isn't compatible").
+        fb_obf_m = re.search(r"^\.class[^\n]+(L[^;\s]+;)", ws.read(onyx_path), re.M)
+        if fb_obf_m:
+            fb_obf = fb_obf_m.group(1)
+            for lp in ws.find_files_containing(ws.common_obf, "Ljava/lang/Boolean;->TRUE:Ljava/lang/Boolean;", "ClassNotFoundException"):
+                lt = ws.read(lp)
+                pat_ldr = re.compile(
+                    rf"(:catch_0[\s\S]{{0,260}}?)(new-instance (v\d+), {re.escape(ws.common_obf)}\s+invoke-direct \{{\3\}}, {re.escape(ws.common_obf)}-><init>\(\)V\s+sput-object \3, L[^;]+;->\w+:{re.escape(ws.common_obf)}\s+)sget-object \3, Ljava/lang/Boolean;->TRUE:Ljava/lang/Boolean;"
+                )
+                ml = pat_ldr.search(lt)
+                if ml:
+                    reg = ml.group(3)
+                    sput_line = re.search(rf"sput-object {reg}, L[^;]+;->\w+:{re.escape(ws.common_obf)}", ml.group(2)).group(0)
+                    repl = (
+                        f"{ml.group(1)}"
+                        f"new-instance {reg}, {fb_obf}\n\n"
+                        f"    invoke-direct {{{reg}}}, {fb_obf}-><init>()V\n\n"
+                        f"    {sput_line}\n\n"
+                        f"    sget-object {reg}, Ljava/lang/Boolean;->FALSE:Ljava/lang/Boolean;"
+                    )
+                    ws.write(lp, lt[: ml.start()] + repl + lt[ml.end() :])
+                    print(f"  [OK  ] device_loader_fallback             -> Patched {lp.relative_to(ws.root)} to instantiate {target_name} & clear incompatible flag", flush=True)
+                    break
 
     onyx_txt = ws.read(onyx_path)
     common_txt = ws.read(common_path)
@@ -2202,19 +2348,49 @@ def apply_onyx_feature_overrides(ws: SmaliWorkspace, overrides: dict):
             results.append((feat_key, "FAILED", "could not resolve Common method signature"))
             continue
 
-        # Ensure superclass method in Common / CommonNote is not final
+        if isinstance(method_sig, tuple) and method_sig[0] == "ALREADY_ON":
+            results.append((feat_key, "OK", f"ALREADY_ON ({method_sig[1]})"))
+            continue
+
+        if isinstance(method_sig, tuple) and method_sig[0] == "W":
+            wsig = method_sig[1]
+            wm_name, wm_rest = wsig.split("(", 1)
+            wm_rest = "(" + wm_rest
+            wtxt_cur = ws.read(ws.wrapper_path)
+            w_pat = re.compile(rf"^\.method public (?:static |final )*{re.escape(wm_name)}{re.escape(wm_rest)}\n.*?^\.end method\n?", re.M | re.S)
+            if w_pat.search(wtxt_cur):
+                w_new = make_smali_method_body(wsig, spec["type"], spec["value"])
+                ws.write(ws.wrapper_path, w_pat.sub(w_new, wtxt_cur, count=1))
+                results.append((feat_key, "OK", f"OVERRIDDEN Wrapper->{wsig} = {spec['value']} ({spec['desc']})"))
+            else:
+                results.append((feat_key, "FAILED", f"Wrapper method {wsig} not found"))
+            continue
+
+        # Walk the full .super chain from target device class up to Common and strip `final`
         m_name, m_rest = method_sig.split("(", 1)
         m_rest = "(" + m_rest
         final_pat = re.compile(rf"^(\.method public )final ({re.escape(m_name)}{re.escape(m_rest)})$", re.M)
         if final_pat.search(common_txt):
             common_txt = final_pat.sub(r"\1\2", common_txt)
             common_changed = True
-        # Also check CommonNote (Onyx's direct superclass)
-        cnote_path = ws.dec_to_path.get("com.mi.device.redmi.CommonNote")
-        if cnote_path:
-            cn_txt = ws.read(cnote_path)
-            if final_pat.search(cn_txt):
-                ws.write(cnote_path, final_pat.sub(r"\1\2", cn_txt))
+        cur_txt = onyx_txt
+        visited_supers = set()
+        while True:
+            ms = re.search(r"^\.super (L[^;\s]+;)", cur_txt, re.M)
+            if not ms:
+                break
+            sup_cls = ms.group(1)
+            if sup_cls in visited_supers or sup_cls == "Ljava/lang/Object;" or sup_cls == ws.common_obf:
+                break
+            visited_supers.add(sup_cls)
+            sup_path = next((sp for sp in ws.dec_to_path.values() if f".class" in ws.read(sp)[:200] and sup_cls in ws.read(sp)[:200]), None)
+            if not sup_path:
+                break
+            sup_txt = ws.read(sup_path)
+            if final_pat.search(sup_txt):
+                sup_txt = final_pat.sub(r"\1\2", sup_txt)
+                ws.write(sup_path, sup_txt)
+            cur_txt = sup_txt
 
         if feat_key == "smooth_zoom_3sat" and getattr(ws, "_onyx_port_helper_dir", None) is not None:
             new_method = (
@@ -2237,7 +2413,248 @@ def apply_onyx_feature_overrides(ws: SmaliWorkspace, overrides: dict):
         else:
             onyx_txt = onyx_txt.rstrip() + "\n\n" + new_method
             action = "INJECTED"
-        results.append((feat_key, "OK", f"{action} Onyx->{method_sig} = {spec['value']} ({spec['desc']})"))
+        results.append((feat_key, "OK", f"{action} {target_name}->{method_sig} = {spec['value']} ({spec['desc']})"))
+
+    # When running on a non-Onyx fallback device (e.g. Venice on Mi18 6.8), override its
+    # flagship telephoto zoom ratio SparseArrays (T0/Y0: 0.7x/3.2x/6.4x/120x) with Onyx's
+    # exact dual-lens ratios (0.6x/1x/2x buttons & [0.6,1,2,5,10]/[0.6,1,2,4,6] extra stops).
+    if target_name != "Onyx":
+        zr_hits = ws.find_files_containing('"toCropRegionConsiderZoomRatio: activeArraySize must be non null"')
+        if zr_hits:
+            zrt = ws.read(zr_hits[0])
+            m_r = re.search(
+                r"\.method public static \w+\(IZZ\[Ljava/lang/Float;\)\[Ljava/lang/Float;([\s\S]*?)\.end method",
+                zrt,
+            )
+            if m_r:
+                sa_calls = re.findall(
+                    rf"invoke-virtual \{{[^}}]+\}}, {re.escape(ws.common_obf)}->(\w+)\(\)Landroid/util/SparseArray;",
+                    m_r.group(1),
+                )
+                if len(sa_calls) >= 2:
+                    btn_m, extra_m = sa_calls[0], sa_calls[1]
+                    onyx_btn_smali = f""".method public final {btn_m}()Landroid/util/SparseArray;
+    .locals 5
+    .annotation system Ldalvik/annotation/Signature;
+        value = {{
+            "()",
+            "Landroid/util/SparseArray<",
+            "[",
+            "Ljava/lang/Float;",
+            ">;"
+        }}
+    .end annotation
+
+    new-instance p0, Landroid/util/SparseArray;
+
+    invoke-direct {{p0}}, Landroid/util/SparseArray;-><init>()V
+
+    const v0, 0x3f19999a    # 0.6f
+
+    invoke-static {{v0}}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v0
+
+    const/high16 v1, 0x3f800000    # 1.0f
+
+    invoke-static {{v1}}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v1
+
+    const/high16 v2, 0x40000000    # 2.0f
+
+    invoke-static {{v2}}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v2
+
+    filled-new-array {{v0, v1, v2}}, [Ljava/lang/Float;
+
+    move-result-object v3
+
+    const/16 v4, 0xa3
+
+    invoke-virtual {{p0, v4, v3}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    filled-new-array {{v0, v1, v2}}, [Ljava/lang/Float;
+
+    move-result-object v3
+
+    const/16 v4, 0xa2
+
+    invoke-virtual {{p0, v4, v3}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    filled-new-array {{v0, v1, v2}}, [Ljava/lang/Float;
+
+    move-result-object v3
+
+    const/16 v4, 0xad
+
+    invoke-virtual {{p0, v4, v3}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    filled-new-array {{v0, v1, v2}}, [Ljava/lang/Float;
+
+    move-result-object v3
+
+    const/16 v4, 0xa9
+
+    invoke-virtual {{p0, v4, v3}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    filled-new-array {{v0, v1, v2}}, [Ljava/lang/Float;
+
+    move-result-object v3
+
+    const/16 v4, 0xa8
+
+    invoke-virtual {{p0, v4, v3}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    filled-new-array {{v1, v2}}, [Ljava/lang/Float;
+
+    move-result-object v3
+
+    const/16 v4, 0xab
+
+    invoke-virtual {{p0, v4, v3}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    filled-new-array {{v1, v2}}, [Ljava/lang/Float;
+
+    move-result-object v3
+
+    const/16 v4, 0xaf
+
+    invoke-virtual {{p0, v4, v3}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    filled-new-array {{v0, v1}}, [Ljava/lang/Float;
+
+    move-result-object v3
+
+    const/16 v4, 0xa7
+
+    invoke-virtual {{p0, v4, v3}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    filled-new-array {{v0, v1}}, [Ljava/lang/Float;
+
+    move-result-object v3
+
+    const/16 v4, 0xb4
+
+    invoke-virtual {{p0, v4, v3}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    return-object p0
+.end method
+"""
+                    onyx_extra_smali = f""".method public final {extra_m}()Landroid/util/SparseArray;
+    .locals 8
+    .annotation system Ldalvik/annotation/Signature;
+        value = {{
+            "()",
+            "Landroid/util/SparseArray<",
+            "Landroid/util/SparseArray<",
+            "[",
+            "Ljava/lang/Float;",
+            ">;>;"
+        }}
+    .end annotation
+
+    new-instance p0, Landroid/util/SparseArray;
+
+    invoke-direct {{p0}}, Landroid/util/SparseArray;-><init>()V
+
+    new-instance v0, Landroid/util/SparseArray;
+
+    invoke-direct {{v0}}, Landroid/util/SparseArray;-><init>()V
+
+    new-instance v1, Landroid/util/SparseArray;
+
+    invoke-direct {{v1}}, Landroid/util/SparseArray;-><init>()V
+
+    const v2, 0x3f19999a    # 0.6f
+
+    invoke-static {{v2}}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v2
+
+    const/high16 v3, 0x3f800000    # 1.0f
+
+    invoke-static {{v3}}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v3
+
+    const/high16 v4, 0x40000000    # 2.0f
+
+    invoke-static {{v4}}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v4
+
+    const/high16 v5, 0x40a00000    # 5.0f
+
+    invoke-static {{v5}}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v5
+
+    const/high16 v6, 0x41200000    # 10.0f
+
+    invoke-static {{v6}}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v6
+
+    filled-new-array {{v2, v3, v4, v5, v6}}, [Ljava/lang/Float;
+
+    move-result-object v5
+
+    const/4 v6, 0x0
+
+    invoke-virtual {{v0, v6, v5}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    const/high16 v5, 0x40800000    # 4.0f
+
+    invoke-static {{v5}}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v5
+
+    const/high16 v7, 0x40c00000    # 6.0f
+
+    invoke-static {{v7}}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v7
+
+    filled-new-array {{v2, v3, v4, v5, v7}}, [Ljava/lang/Float;
+
+    move-result-object v2
+
+    invoke-virtual {{v1, v6, v2}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    const/16 v2, 0xa3
+
+    invoke-virtual {{p0, v2, v0}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    const/16 v2, 0xa7
+
+    invoke-virtual {{p0, v2, v0}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    const/16 v2, 0xa8
+
+    invoke-virtual {{p0, v2, v0}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    const/16 v0, 0xa2
+
+    invoke-virtual {{p0, v0, v1}}, Landroid/util/SparseArray;->put(ILjava/lang/Object;)V
+
+    return-object p0
+.end method
+"""
+                    for zm_name, zm_body, zm_desc in (
+                        (btn_m, onyx_btn_smali, "Onyx zoom buttons [0.6x/1x/2x]"),
+                        (extra_m, onyx_extra_smali, "Onyx extra zoom ratios [0.6/1/2/5/10 & 0.6/1/2/4/6]"),
+                    ):
+                        zpat = re.compile(
+                            rf"^\.method[^\n]* {re.escape(zm_name)}\(\)Landroid/util/SparseArray;\n.*?^\.end method\n?",
+                            re.M | re.S,
+                        )
+                        if zpat.search(onyx_txt):
+                            onyx_txt = zpat.sub(zm_body, onyx_txt, count=1)
+                        else:
+                            onyx_txt = onyx_txt.rstrip() + "\n\n" + zm_body
+                        results.append((f"onyx_zoom_{zm_name}", "OK", f"OVERRIDDEN {target_name}->{zm_name}()Landroid/util/SparseArray; ({zm_desc})"))
 
     ws.write(onyx_path, onyx_txt)
     if common_changed:
@@ -2477,20 +2894,35 @@ def patch_compat_enable_front_pro_mode(ws: SmaliWorkspace):
     if not dg_ok:
         return False, "Failed to patch DataItemGlobal.C(I)I for 0xa7/0xb4"
 
-    # 2. ProModuleUI (0xa7): replace 0xd2 (NONE) with 0xc1 (Camera Flip) in e()LA4/g;
-    pro_hits = ws.find_files_containing("LA4/B1$a;", "LA4/x$a;", "0xa7")
+    # 2. ProModuleUI (0xa7): dynamically locate 0xd2 (NONE) -> 0xc1 (Camera Flip)
+    pro_hits = ws.find_files_containing("const/16 p0, 0xa7", "const/16 v4, 0xd2")
     pro_ok = False
+    ui_g_cls = "LA4/g;"
+    flip_builder_cls = "LA4/x$a;"
+    flip_cls = "LA4/x;"
+    base_builder_cls = "LA4/b$b;"
+    base_cls = "LA4/b;"
     for p in pro_hits:
-        txt = ws.read(p)
-        if "const/16 p0, 0xa7" not in txt:
-            continue
-        m_meth = re.search(r'(\.method public final e\(\)LA4/g;[\s\S]*?\.end method)', txt)
+        t = ws.read(p)
+        m_meth = None
+        for cand in re.finditer(r'(\.method public (?:final )?\w+\(\)(L[^;]+;)\n[\s\S]*?\.end method)', t):
+            if "const/16 v4, 0xd2" in cand.group(1) or "const/16 v4, 0xc1" in cand.group(1):
+                if "Ljava/util/" not in cand.group(2):
+                    m_meth = cand
+                    break
         if not m_meth:
             continue
         m_body = m_meth.group(1)
+        ui_g_cls = m_meth.group(2)
+        m_fb = re.search(r'iput v4, v\d+, (L[^;]+;)->b:I[\s\S]{0,120}?invoke-virtual \{v\d+\}, (L[^;]+;)->a\(\)(L[^;]+;)', m_body)
+        if m_fb:
+            base_builder_cls = m_fb.group(1)
+            flip_builder_cls = m_fb.group(2)
+            flip_cls = m_fb.group(3)
+            base_cls = re.sub(r'\$[^;]+;$', ';', base_builder_cls)
         if "const/16 v4, 0xd2" in m_body:
             m_body = m_body.replace("const/16 v4, 0xd2", "const/16 v4, 0xc1", 1)
-            ws.write(p, txt[: m_meth.start(1)] + m_body + txt[m_meth.end(1) :])
+            ws.write(p, t[: m_meth.start(1)] + m_body + t[m_meth.end(1) :])
             notes.append(f"ProModuleUI={p.relative_to(ws.root)}(patched)")
             pro_ok = True
             break
@@ -2499,139 +2931,229 @@ def patch_compat_enable_front_pro_mode(ws: SmaliWorkspace):
             pro_ok = True
             break
     if not pro_ok:
-        return False, "Failed to patch ProModuleUI.e() for 0xc1"
+        return False, "Failed to patch ProModuleUI.e()/g() for 0xc1"
 
-    # 3. ProVideoModuleUI (0xb4): add LA4/x$a (0xc1 Camera Flip) to e()LA4/g;
-    pv_hits = ws.find_files_containing("LA4/B1$a;", "->w2()Z", "0xb4")
+    # 3. ProVideoModuleUI (0xb4): add flip_builder_cls (0xc1 Camera Flip) dynamically
+    pv_hits = ws.find_files_containing("const/16 p0, 0xb4", ui_g_cls)
     pv_ok = False
     for p in pv_hits:
-        txt = ws.read(p)
-        if "const/16 p0, 0xb4" not in txt:
-            continue
-        m_meth = re.search(r'(\.method public e\(\)LA4/g;[\s\S]*?\.end method)', txt)
+        t = ws.read(p)
+        m_meth = re.search(rf'(\.method public (?:final )?\w+\(\){re.escape(ui_g_cls)}\n[\s\S]*?\.end method)', t)
         if not m_meth:
             continue
         m_body = m_meth.group(1)
-        if "LA4/x$a;" in m_body:
+        if flip_builder_cls in m_body:
             notes.append(f"ProVideoModuleUI={p.relative_to(ws.root)}(already)")
             pv_ok = True
             break
-        old_block = (
-            "    .locals 5\n"
+        pat_tail = re.compile(
+            rf'(invoke-virtual \{{v2\}}, (L[^;]+;)->a\(\)(L[^;]+;)\s+move-result-object v2\s+)'
+            rf'const/4 v3, 0x3\s+new-array v3, v3, \[{re.escape(base_cls)}\s+'
+            rf'const/4 v4, 0x0\s+aput-object v0, v3, v4\s+'
+            rf'const/4 v0, 0x1\s+aput-object v1, v3, v0\s+'
+            rf'const/4 v0, 0x2\s+aput-object v2, v3, v0\s+'
+            rf'invoke-direct \{{p0, v3\}}, {re.escape(ui_g_cls)}-><init>\(\[{re.escape(base_cls)}\)V'
         )
-        old_tail = (
-            "    invoke-virtual {v2}, LA4/B1$a;->a()LA4/B1;\n\n"
-            "    move-result-object v2\n\n"
-            "    const/4 v3, 0x3\n\n"
-            "    new-array v3, v3, [LA4/b;\n\n"
-            "    const/4 v4, 0x0\n\n"
-            "    aput-object v0, v3, v4\n\n"
-            "    const/4 v0, 0x1\n\n"
-            "    aput-object v1, v3, v0\n\n"
-            "    const/4 v0, 0x2\n\n"
-            "    aput-object v2, v3, v0\n\n"
-            "    invoke-direct {p0, v3}, LA4/g;-><init>([LA4/b;)V"
-        )
-        new_tail = (
-            "    invoke-virtual {v2}, LA4/B1$a;->a()LA4/B1;\n\n"
-            "    move-result-object v2\n\n"
-            "    new-instance v3, LA4/x$a;\n\n"
-            "    invoke-direct {v3}, LA4/x$a;-><init>()V\n\n"
-            "    const/16 v4, 0xc1\n\n"
-            "    iput v4, v3, LA4/b$b;->b:I\n\n"
-            "    const/4 v4, 0x1\n\n"
-            "    iput-boolean v4, v3, LA4/b$b;->c:Z\n\n"
-            "    invoke-virtual {v3}, LA4/x$a;->a()LA4/x;\n\n"
-            "    move-result-object v3\n\n"
-            "    const/4 v4, 0x4\n\n"
-            "    new-array v4, v4, [LA4/b;\n\n"
-            "    const/4 v5, 0x0\n\n"
-            "    aput-object v0, v4, v5\n\n"
-            "    const/4 v5, 0x1\n\n"
-            "    aput-object v1, v4, v5\n\n"
-            "    const/4 v5, 0x2\n\n"
-            "    aput-object v2, v4, v5\n\n"
-            "    const/4 v5, 0x3\n\n"
-            "    aput-object v3, v4, v5\n\n"
-            "    invoke-direct {p0, v4}, LA4/g;-><init>([LA4/b;)V"
-        )
-        if old_block in m_body and old_tail in m_body:
-            m_body = m_body.replace(old_block, "    .locals 6\n", 1).replace(old_tail, new_tail, 1)
-            ws.write(p, txt[: m_meth.start(1)] + m_body + txt[m_meth.end(1) :])
+        m_tail = pat_tail.search(m_body)
+        if m_tail and "    .locals 5\n" in m_body:
+            new_tail = (
+                f"{m_tail.group(1)}"
+                f"new-instance v3, {flip_builder_cls}\n\n"
+                f"    invoke-direct {{v3}}, {flip_builder_cls}-><init>()V\n\n"
+                f"    const/16 v4, 0xc1\n\n"
+                f"    iput v4, v3, {base_builder_cls}->b:I\n\n"
+                f"    const/4 v4, 0x1\n\n"
+                f"    iput-boolean v4, v3, {base_builder_cls}->c:Z\n\n"
+                f"    invoke-virtual {{v3}}, {flip_builder_cls}->a(){flip_cls}\n\n"
+                f"    move-result-object v3\n\n"
+                f"    const/4 v4, 0x4\n\n"
+                f"    new-array v4, v4, [{base_cls}\n\n"
+                f"    const/4 v5, 0x0\n\n"
+                f"    aput-object v0, v4, v5\n\n"
+                f"    const/4 v5, 0x1\n\n"
+                f"    aput-object v1, v4, v5\n\n"
+                f"    const/4 v5, 0x2\n\n"
+                f"    aput-object v2, v4, v5\n\n"
+                f"    const/4 v5, 0x3\n\n"
+                f"    aput-object v3, v4, v5\n\n"
+                f"    invoke-direct {{p0, v4}}, {ui_g_cls}-><init>([{base_cls})V"
+            )
+            m_body = m_body.replace("    .locals 5\n", "    .locals 6\n", 1)
+            m_body = m_body[: m_tail.start()] + new_tail + m_body[m_tail.end() :]
+            ws.write(p, t[: m_meth.start(1)] + m_body + t[m_meth.end(1) :])
             notes.append(f"ProVideoModuleUI={p.relative_to(ws.root)}(patched)")
             pv_ok = True
             break
     if not pv_ok:
-        return False, "Failed to patch ProVideoModuleUI.e() for 0xc1"
+        return False, f"Failed to patch ProVideoModuleUI for 0xc1 ({ui_g_cls})"
 
-    # 4. PickerView / LA4/C1 (:pswitch_18 for 0xc1): keep OnClickListener on camera_picker_new_layout
+    # 4. PickerView: resolve resource ids dynamically via public.xml
     pub_xml = ws.root / "res" / "values" / "public.xml"
-    picker_new_id = "0x7f0b01a5"
+    pub_ids = {}
     if pub_xml.is_file():
-        m_pub = re.search(r'<public type="id" name="camera_picker_new_layout" id="(0x[0-9a-fA-F]+)"', pub_xml.read_text(encoding="utf-8"))
-        if m_pub:
-            picker_new_id = m_pub.group(1)
+        for nm, hx in re.findall(r'<public type="id" name="([^"]+)" id="(0x[0-9a-fA-F]+)"', pub_xml.read_text(encoding="utf-8")):
+            pub_ids[nm] = hx
+    picker_new_id = pub_ids.get("camera_picker_new_layout", "0x7f0b01a5")
+    picker_cand_ids = []
+    for k, fallback in (("work_space_layout", "0x7f0b0d45"), ("v9_camera_picker", "0x7f0b0d5b")):
+        val = pub_ids.get(k, fallback)
+        if val not in picker_cand_ids:
+            picker_cand_ids.append(val)
 
-    c1_hits = ws.find_files_containing("0x7f0b0d5b", "0x7f0b089a", "setOnClickListener")
     c1_ok = False
-    for p in c1_hits:
-        txt = ws.read(p)
-        pat_c1 = re.compile(
-            r'(const (v\d+), 0x7f0b0d5b\s+if-eq (v\d+), \2, (:cond_\w+)\s+)'
-            r'(iget-object \3, [pv]\d+, [^\n]+\s+const/\d+ v\d+, 0x0\s+invoke-virtual \{\3, v\d+\}, Landroid/view/View;->setOnClickListener)'
-        )
-        m_c1 = pat_c1.search(txt)
-        if m_c1:
-            inject = (
-                f"const {m_c1.group(2)}, {picker_new_id}\n\n"
-                f"    if-eq {m_c1.group(3)}, {m_c1.group(2)}, {m_c1.group(4)}\n\n    "
+    for picker_v_id in picker_cand_ids:
+        c1_hits = ws.find_files_containing(picker_v_id, "setOnClickListener")
+        for p in c1_hits:
+            t = ws.read(p)
+            pat_c1 = re.compile(
+                rf'(const (v\d+), {re.escape(picker_v_id)}\s+if-eq (v\d+), \2, (:cond_\w+)\s+)'
+                r'(iget-object \3, [pv]\d+, [^\n]+\s+const/\d+ v\d+, 0x0\s+invoke-virtual \{\3, v\d+\}, Landroid/view/View;->setOnClickListener)'
             )
-            txt = txt[: m_c1.start(5)] + inject + txt[m_c1.start(5) :]
-            ws.write(p, txt)
-            notes.append(f"PickerClick={p.relative_to(ws.root)}(patched)")
-            c1_ok = True
-            break
-        elif re.search(rf'0x7f0b0d5b[\s\S]{{0,120}}{re.escape(picker_new_id)}', txt):
-            notes.append(f"PickerClick={p.relative_to(ws.root)}(already)")
-            c1_ok = True
+            m_c1 = pat_c1.search(t)
+            if m_c1:
+                inject = (
+                    f"const {m_c1.group(2)}, {picker_new_id}\n\n"
+                    f"    if-eq {m_c1.group(3)}, {m_c1.group(2)}, {m_c1.group(4)}\n\n    "
+                )
+                t = t[: m_c1.start(5)] + inject + t[m_c1.start(5) :]
+                ws.write(p, t)
+                notes.append(f"PickerClick={p.relative_to(ws.root)}(patched)")
+                c1_ok = True
+                break
+            elif re.search(rf'{re.escape(picker_v_id)}[\s\S]{{0,120}}{re.escape(picker_new_id)}', t):
+                notes.append(f"PickerClick={p.relative_to(ws.root)}(already)")
+                c1_ok = True
+                break
+        if c1_ok:
             break
     if not c1_ok:
-        return False, "Failed to patch PickerClick (:pswitch_18) for camera_picker_new_layout"
+        notes.append("PickerClick(skipped-not-present)")
 
-    # 5. ComponentManuallyLens (s2/B0.q(I)): return empty rear-lens map when mCameraId == 1 (Front)
-    lens_hits = ws.find_files_containing("pref_camera_zoom_mode_entry_ultra_abbr", "Ls2/B0$c;")
+    # 5. ComponentManuallyLens: dynamically locate via "pref_camera_zoom_mode_entry_ultra_abbr"
+    lens_hits = ws.find_files_containing("pref_camera_zoom_mode_entry_ultra_abbr", "Ljava/util/LinkedHashMap;")
     lens_ok = False
     for p in lens_hits:
-        txt = ws.read(p)
-        m_q = re.search(r'(.method public final q\(I\)Ls2/B0\$c;[\s\S]*?\.end method)', txt)
+        t = ws.read(p)
+        m_cls = re.search(r'^\.class[^\n]+(L[^;\s]+;)', t, re.M)
+        if not m_cls:
+            continue
+        l_cls = m_cls.group(1)
+        m_q = re.search(r'(\.method public final \w+\(I\)(L[^;]+;)\n[\s\S]*?\.end method)', t)
         if not m_q:
             continue
         q_body = m_q.group(1)
+        q_ret = m_q.group(2)
         if ":cond_front_guard_ok" in q_body:
             notes.append(f"FrontLensGuard={p.relative_to(ws.root)}(already)")
             lens_ok = True
             break
-        anchor = "    invoke-virtual {p0, p1}, Ls2/B0;->getKey(I)Ljava/lang/String;\n\n    new-instance p0, Ljava/util/LinkedHashMap;"
-        guard = (
-            "    invoke-virtual {p0, p1}, Ls2/B0;->getKey(I)Ljava/lang/String;\n\n"
-            "    iget v1, p0, Ls2/B0;->a:I\n\n"
-            "    const/4 v2, 0x1\n\n"
-            "    if-ne v1, v2, :cond_front_guard_ok\n\n"
-            "    new-instance p0, Ljava/util/LinkedHashMap;\n\n"
-            "    invoke-direct {p0}, Ljava/util/LinkedHashMap;-><init>()V\n\n"
-            "    iput-object p0, v0, Ls2/B0$c;->a:Ljava/util/LinkedHashMap;\n\n"
-            "    return-object v0\n\n"
-            "    :cond_front_guard_ok\n"
-            "    new-instance p0, Ljava/util/LinkedHashMap;"
-        )
-        if anchor in q_body:
-            q_body = q_body.replace(anchor, guard, 1)
-            ws.write(p, txt[: m_q.start(1)] + q_body + txt[m_q.end(1) :])
+        pat_anch = re.compile(rf'(invoke-virtual \{{p0, p1\}}, {re.escape(l_cls)}->getKey\(I\)Ljava/lang/String;\s+)(new-instance p0, Ljava/util/LinkedHashMap;)')
+        ma = pat_anch.search(q_body)
+        if ma:
+            guard = (
+                f"{ma.group(1)}"
+                f"iget v1, p0, {l_cls}->a:I\n\n"
+                f"    const/4 v2, 0x1\n\n"
+                f"    if-ne v1, v2, :cond_front_guard_ok\n\n"
+                f"    new-instance p0, Ljava/util/LinkedHashMap;\n\n"
+                f"    invoke-direct {{p0}}, Ljava/util/LinkedHashMap;-><init>()V\n\n"
+                f"    iput-object p0, v0, {q_ret}->a:Ljava/util/LinkedHashMap;\n\n"
+                f"    return-object v0\n\n"
+                f"    :cond_front_guard_ok\n"
+                f"    {ma.group(2)}"
+            )
+            q_body = q_body[: ma.start()] + guard + q_body[ma.end() :]
+            ws.write(p, t[: m_q.start(1)] + q_body + t[m_q.end(1) :])
             notes.append(f"FrontLensGuard={p.relative_to(ws.root)}(patched)")
             lens_ok = True
             break
     if not lens_ok:
-        return False, "Failed to patch FrontLensGuard in s2/B0.q(I)"
+        notes.append("FrontLensGuard(skipped-not-present)")
+
+    # 6. u6/a.smali (Camera2 reset): remove `if (moduleIndex == 0xa7) setCameraIdTransient(0)`
+    a0_hits = ws.find_files_containing("setCameraIdTransient: mLastCameraId = ", "Lu2/V;->")
+    dg_cls = "Lu2/V;"
+    a0_m = "a0"
+    for p in a0_hits:
+        t = ws.read(p)
+        mc = re.search(r'^\.class[^\n]+(L[^;\s]+;)', t, re.M)
+        if mc:
+            dg_cls = mc.group(1)
+        mm = re.search(r'\.method public final (\w+)\(I\)V\n[\s\S]{0,600}?setCameraIdTransient: mLastCameraId = ', t)
+        if mm:
+            a0_m = mm.group(1)
+            break
+    u6_sig = f"{dg_cls}->{a0_m}(I)V"
+    u6_hits = ws.find_files_containing(u6_sig, "const/16 v4, 0xa6")
+    u6_ok = False
+    for p in u6_hits:
+        t = ws.read(p)
+        pat_u6 = re.compile(
+            r'(const/16 v4, 0xa6\s+if-eq v15, v4, (:cond_\w+)\s+)(if-eq v15, v0, \2\s+)'
+            r'(const/16 v0, 0xab[\s\S]{0,350}?' + re.escape(u6_sig) + r')'
+        )
+        mu = pat_u6.search(t)
+        if mu:
+            t = t[: mu.start(3)] + t[mu.end(3) :]
+            ws.write(p, t)
+            notes.append(f"ProResetGuard={p.relative_to(ws.root)}(patched)")
+            u6_ok = True
+            break
+        elif re.search(r'const/16 v4, 0xa6\s+if-eq v15, v4, (:cond_\w+)\s+const/16 v0, 0xab', t):
+            notes.append(f"ProResetGuard={p.relative_to(ws.root)}(already)")
+            u6_ok = True
+            break
+    if not u6_ok:
+        notes.append("ProResetGuard(skipped-not-present)")
+
+    # 7. ProModuleConfig.i(y3/y;)I: when front camera (p1.a()==true) in algo-up branch,
+    #    return 0x9001 (SingleFront VendorOpMode, MialgoOpMode=0x8005) instead of 0x9008
+    #    (SESSION_OPERATION_MODE_ALGO_UP_MANUAL) or 0x8005, neither of which exists as a
+    #    VendorOpMode for roleId=1 in Onyx's mivivendorstreamconfig.json (causes Broken pipe -32).
+    op_hits = ws.find_files_containing("getOperatingMode: SESSION_OPERATION_MODE_ALGO_UP_MANUAL", "0x9008")
+    op_ok = False
+    for p in op_hits:
+        t = ws.read(p)
+        m_i = re.search(r'(\.method public final \w+\((L[^;]+;)\)I\n[\s\S]*?\.end method)', t)
+        if not m_i:
+            continue
+        ibody = m_i.group(1)
+        param_cls = m_i.group(2)
+        if ":cond_pro_front_op_ok" in ibody:
+            updated = re.sub(
+                r'(:cond_pro_front_op_ok[\s\S]{0,40}?|if-eqz v0, :cond_pro_front_op_ok\s+const p0, )0x8005',
+                r'\g<1>0x9001',
+                ibody,
+            )
+            if updated != ibody:
+                ws.write(p, t[: m_i.start(1)] + updated + t[m_i.end(1) :])
+                notes.append(f"ProFrontOpMode={p.relative_to(ws.root)}(upgraded->0x9001)")
+            else:
+                notes.append(f"ProFrontOpMode={p.relative_to(ws.root)}(already)")
+            op_ok = True
+            break
+        pat_top = re.compile(
+            rf'(if-eqz v0, :cond_\w+\s+)(invoke-static \{{\}}, Lcom/android/camera/data/data/r;->\w+\(\)Z)'
+        )
+        mt = pat_top.search(ibody)
+        if mt and f"invoke-virtual {{p1}}, {param_cls}->a()Z" in ibody:
+            guard = (
+                f"{mt.group(1)}"
+                f"invoke-virtual {{p1}}, {param_cls}->a()Z\n\n"
+                f"    move-result v0\n\n"
+                f"    if-eqz v0, :cond_pro_front_op_ok\n\n"
+                f"    const p0, 0x9001\n\n"
+                f"    return p0\n\n"
+                f"    :cond_pro_front_op_ok\n"
+                f"    {mt.group(2)}"
+            )
+            new_ibody = ibody[: mt.start()] + guard + ibody[mt.end() :]
+            ws.write(p, t[: m_i.start(1)] + new_ibody + t[m_i.end(1) :])
+            notes.append(f"ProFrontOpMode={p.relative_to(ws.root)}(0x9008->0x9001 on front)")
+            op_ok = True
+            break
+    if not op_ok:
+        notes.append("ProFrontOpMode(skipped-not-present)")
 
     return True, ", ".join(notes)
 
@@ -2640,30 +3162,614 @@ def patch_compat_pro_video_lut_without_log(ws: SmaliWorkspace):
     """
     Allow Live .cube / Film LUT selector in Pro Video (0xb4) even when 10-bit Log is OFF.
     """
-    hits = ws.find_files_containing('"pref_camera_pro_video_log_lut_select_position"', "0x7f080775")
+    hits = ws.find_files_containing('"pref_camera_pro_video_log_lut_select_position"')
     for p in hits:
-        txt = ws.read(p)
-        m_r = re.search(r'(\.method public static r\(Ljava/util/ArrayList;\)V[\s\S]*?\.end method)', txt)
+        t = ws.read(p)
+        m_r = re.search(r'(\.method public static \w+\(Ljava/util/ArrayList;\)V[\s\S]*?\.end method)', t)
         if not m_r:
             continue
         body = m_r.group(1)
+        if '"pref_camera_pro_video_log_lut_select_position"' not in body:
+            continue
         pat_call = re.compile(
-            r'invoke-static \{v0\}, Lcom/android/camera/data/data/x;->n0\(I\)Z\s+move-result (v\d+)'
+            r'invoke-static \{v0\}, Lcom/android/camera/data/data/\w+;->\w+\(I\)Z\s+move-result (v\d+)'
         )
         matches = list(pat_call.finditer(body))
         if not matches:
-            if "const/4 v1, 0x1" in body and "0x7f080775" in body:
-                return True, f"already patched ({p.relative_to(ws.root)})"
             continue
         new_body = pat_call.sub(lambda m: f"const/4 {m.group(1)}, 0x1", body)
-        ws.write(p, txt[: m_r.start(1)] + new_body + txt[m_r.end(1) :])
+        ws.write(p, t[: m_r.start(1)] + new_body + t[m_r.end(1) :])
         return True, f"patched {len(matches)} Log-LUT gate(s) in {p.relative_to(ws.root)}"
-    return False, "Could not locate Pro Video LUT method r(ArrayList)"
+    return False, "Could not locate Pro Video LUT method containing pref_camera_pro_video_log_lut_select_position"
 
 
 # ---------------------------------------------------------------------------
 # Version suffix tagging in apktool.yml
 # ---------------------------------------------------------------------------
+
+
+
+def patch_compat_fix_dual_video_4k_front(ws: SmaliWorkspace):
+    """
+    Fix stretched/squished front camera preview in Dual Video 4K mode on Onyx.
+    Both DualVideoModuleBase.getFrontPreviewSize() (when main cam is front) and
+    lambda$startPreviewSession$* ("getSubPreviewSize: ", when sub cam is front)
+    request 3840x2160 when Dual Video quality is 4K ("8"), which the front sensor
+    does not support natively. Clamp both to 1920x1080 while keeping rear cam
+    and composite output at 4K.
+    """
+    hits = ws.find_files_containing("getFrontPreviewSize", "getBackPreviewSize")
+    if not hits:
+        return True, "DualVideoModuleBase not found (skipped)"
+    notes = []
+    for p in hits:
+        t = ws.read(p)
+        changed = False
+        m = re.search(
+            r'(\.method[^\n]*getFrontPreviewSize\(\)Landroid/util/Size;[\s\S]*?\.end method)',
+            t,
+        )
+        if m:
+            body = m.group(1)
+            pat_4k = re.compile(
+                r'(const/16 (v\d+), )0xf00(\s+const/16 (v\d+), )0x870'
+            )
+            if pat_4k.search(body):
+                new_body = pat_4k.sub(r'\g<1>0x780\g<3>0x438', body, count=1)
+                t = t[: m.start(1)] + new_body + t[m.end(1) :]
+                changed = True
+                notes.append("getFrontPreviewSize(3840x2160->1920x1080)")
+            elif "0x780" in body and "0x438" in body and "0xf00" not in body:
+                notes.append("getFrontPreviewSize(already)")
+
+        m_sub = re.search(
+            r'(\.method[^\n]*lambda\$startPreviewSession\$\d+\([^\n]*\)Landroid/view/Surface;[\s\S]*?\.end method)',
+            t,
+        )
+        if m_sub:
+            sbody = m_sub.group(1)
+            if '"getSubPreviewSize: "' in sbody:
+                pat_sub = re.compile(
+                    r'(sget-object (v\d+), (L[^;]+;)->(\w+):Landroid/util/Size;\s+'
+                    r'const-string v\d+, "5"[\s\S]{0,400}?'
+                    r'const-string v\d+, "8"[\s\S]{0,250}?'
+                    r'sget-object \2, \3->)(\w+)(:Landroid/util/Size;)'
+                )
+                ms = pat_sub.search(sbody)
+                if ms:
+                    f_1080, f_4k = ms.group(4), ms.group(5)
+                    if f_4k != f_1080:
+                        new_sbody = sbody[: ms.start(5)] + f_1080 + sbody[ms.end(5) :]
+                        t = t[: m_sub.start(1)] + new_sbody + t[m_sub.end(1) :]
+                        changed = True
+                        notes.append(f"SubPreviewSize({ms.group(3)}->{f_4k}->{f_1080})")
+                    else:
+                        notes.append("SubPreviewSize(already)")
+        if changed:
+            ws.write(p, t)
+        if notes:
+            return True, f"{', '.join(notes)} in {p.relative_to(ws.root)}"
+    return True, "DualVideo 4K front preview branch not present (skipped)"
+
+
+
+def patch_compat_fix_fastshot_camera_id(ws: SmaliWorkspace):
+    """
+    Fastshot / Street mode (0xe1) requests logical camera roleId=65 (0x41) via
+    Camera2CompatAdapterRole.getAuxCameraId() (m()I). Onyx HAL only exposes
+    standard SAT roleId=60 (0x3c, cameraId=3), causing actualCameraId=-1 and
+    a preview freeze loop. Fall back from roleId=65 -> roleId=60 when missing.
+    """
+    anchor = "Warning: getAuxCameraId(): #init() failed, roleId=65"
+    hits = ws.find_files_containing(anchor)
+    for p in hits:
+        text = ws.read(p)
+        pat_method = re.compile(
+            r'(\.method public final declared-synchronized \w+\(\)I\n(?:(?!\.end method)[\s\S])*?'
+            + re.escape(anchor)
+            + r'(?:(?!\.end method)[\s\S])*?\.end method)'
+        )
+        m = pat_method.search(text)
+        if not m:
+            continue
+        body = m.group(1)
+        if "const/16 v3, 0x3c" in body or ", 0x3c\n" in body:
+            return True, f"roleId=65->60 fallback in {p.relative_to(ws.root)}(already)"
+        pat_lookup = re.compile(
+            r'(iget-object (v\d+), p0, (L[^;]+;->\w+:Landroid/util/SparseIntArray;)\s+'
+            r'const/16 (v\d+), 0x41\s+'
+            r'invoke-virtual \{\2, \4, (v\d+)\}, Landroid/util/SparseIntArray;->get\(II\)I\s+'
+            r'move-result \2\s+'
+            r'if-ne \2, \5, (:cond_\w+)\s+)'
+        )
+        ml = pat_lookup.search(body)
+        if not ml:
+            continue
+        v_obj, field_ref, v_role, v_def, cond_lbl = (
+            ml.group(2), ml.group(3), ml.group(4), ml.group(5), ml.group(6)
+        )
+        fallback = (
+            f"{ml.group(1)}"
+            f"iget-object {v_obj}, p0, {field_ref}\n\n"
+            f"    const/16 {v_role}, 0x3c\n\n"
+            f"    invoke-virtual {{{v_obj}, {v_role}, {v_def}}}, Landroid/util/SparseIntArray;->get(II)I\n\n"
+            f"    move-result {v_obj}\n\n"
+            f"    if-ne {v_obj}, {v_def}, {cond_lbl}\n\n"
+            f"    "
+        )
+        new_body = body[: ml.start()] + fallback + body[ml.end() :]
+        ws.write(p, text[: m.start(1)] + new_body + text[m.end(1) :])
+        return True, f"roleId=65->60 fallback in {p.relative_to(ws.root)}"
+    return True, "roleId=65 getAuxCameraId not present (skipped)"
+
+
+def patch_compat_fix_leica_essential_lut(ws: SmaliWorkspace):
+    """
+    Leica Essential (LegendaryModule, mode 0x100) only sends session parameter
+    `com.xiaomi.sessionparams.legendMode` (1=M9, 2=M3, 3=M10R) to the Camera HAL.
+    Onyx HAL lacks Leica ISP support and ignores this vendor tag, leaving M3, M9,
+    and M10-R with zero visual effect.
+
+    Bridge mode 0x100 inside Camera2Module.updateFilter()V directly into
+    MiuiCamera's native GPU 3D LUT / EffectController pipeline (applies to both
+    live preview and captured JPEG/HEIC):
+      - M3 (Monopan 50) -> L_DARK_HIGH (Leica Monochrome HC + native film grain & vignette)
+      - M9 (Warm CCD)   -> LC_BRS (Leica Brass warm analog look)
+      - M10-R (Classic) -> LC_CLS (Leica Classic crisp rich contrast)
+    """
+    # 1. Resolve ComponentConfigLegendary class (e.g. Lr2/D;)
+    leg_cls = None
+    for p in ws.find_files_containing('"M10R"', '"M3"', '"M9"'):
+        t = ws.read(p)
+        if ".super Lcom/android/camera/data/data/c;" in t and ".method public final getItems()" in t:
+            mc = re.search(r'\.class\s+[^\n]*(L[^;\s]+;)', t)
+            if mc:
+                leg_cls = mc.group(1)
+                break
+    if not leg_cls:
+        return True, "ComponentConfigLegendary not present (skipped)"
+
+    # 2. Resolve Leica 3D LUT enum ordinals dynamically from FilterType enum
+    ft_hits = ws.find_files_containing('"L_DARK_HIGH"', '"lut_normal_dark_high"')
+    if not ft_hits:
+        return False, "FilterType enum (L_DARK_HIGH) not found"
+    ft_text = ws.read(ft_hits[0])
+
+    def _find_ord(names):
+        for nm in names:
+            m = re.search(
+                rf'const-string\s+v\d+,\s+"{re.escape(nm)}"\s+const(?:/16|/4)?\s+v\d+,\s+(0x[0-9a-fA-F]+|\d+)',
+                ft_text,
+            )
+            if m:
+                return int(m.group(1), 0)
+        return None
+
+    m3_ord = _find_ord(["L_DARK_HIGH", "N_WHITEANDBLACK"])
+    m9_ord = _find_ord(["LC_BRS", "L_BROWN", "N_CLASSIC"])
+    m10r_ord = _find_ord(["LC_CLS", "LC_CHR", "N_CLASSIC"])
+    if m3_ord is None or m9_ord is None or m10r_ord is None:
+        return False, f"Failed to resolve LUT ordinals: m3={m3_ord} m9={m9_ord} m10r={m10r_ord}"
+
+    fid_m3 = 0x10000 | m3_ord
+    fid_m9 = 0x10000 | m9_ord
+    fid_m10r = 0x10000 | m10r_ord
+
+    # 3. Ensure LegendaryModule registers RENDERER_FILTER in onRenderEngineCreate/Destroy
+    leg_mod_note = ""
+    leg_mod_hits = ws.find_files_containing('.class public Lcom/android/camera/features/mode/legendary/LegendaryModule;')
+    if leg_mod_hits:
+        lm_path = leg_mod_hits[0]
+        lm_txt = ws.read(lm_path)
+        if "# onyx-leica-essential-renderer" not in lm_txt:
+            # Resolve RENDERER_FILTER enum field from FilterRenderer ("FilterRenderer")
+            rf_field = None
+            for fp in ws.find_files_containing('"FilterRenderer"', '"skip onAttach, this renderer already be attached"'):
+                ft = ws.read(fp)
+                mf = re.search(r'sget-object\s+p0,\s+(L[^;]+;->\w+:L[^;]+;)', ft)
+                if mf:
+                    rf_field = mf.group(1)
+                    break
+            # Resolve BaseModule / mCallback / Ui() / addLocalRenderer / removeLocalRenderer from CaptureModule
+            cap_hits = ws.find_files_containing('.class public Lcom/android/camera/features/mode/capture/CaptureModule;')
+            if rf_field and cap_hits:
+                cap_txt = ws.read(cap_hits[0])
+                m_cr = re.search(
+                    r'\.method public onRenderEngineCreate\(\)V\s+\.locals \d+\s+'
+                    r'invoke-super \{p0\}, (L[^;]+;)->onRenderEngineCreate\(\)V\s+'
+                    r'iget-object v0, p0, (L[^;]+;->mCallback:L[^;]+;)\s+'
+                    r'invoke-interface \{v0\}, (L[^;]+;->\w+\(\)L[^;]+;)\s+'
+                    r'move-result-object v0\s+if-eqz v0, :cond_\w+\s+'
+                    r'sget-object v1, L[^;]+;->\w+:L[^;]+;\s+'
+                    r'invoke-interface \{v0, v1\}, (L[^;]+;->\w+\(L[^;]+;\)L[^;]+;)',
+                    cap_txt,
+                )
+                m_ds = re.search(
+                    r'\.method public onRenderEngineDestroy\(\)V(?:(?!\.end method)[\s\S])*?'
+                    r'sget-object v0, ' + re.escape(rf_field) + r'\s+'
+                    r'invoke-interface \{p0, v0\}, (L[^;]+;->\w+\(L[^;]+;\)V)',
+                    cap_txt,
+                )
+                if m_cr and m_ds:
+                    base_cls, cb_field, ui_call, add_call = m_cr.group(1), m_cr.group(2), m_cr.group(3), m_cr.group(4)
+                    rm_call = m_ds.group(1)
+                    renderer_methods = (
+                        f"\n# onyx-leica-essential-renderer\n"
+                        f".method public onRenderEngineCreate()V\n"
+                        f"    .locals 2\n\n"
+                        f"    invoke-super {{p0}}, {base_cls}->onRenderEngineCreate()V\n\n"
+                        f"    iget-object v0, p0, {cb_field}\n\n"
+                        f"    if-eqz v0, :onyx_le_rc_end\n\n"
+                        f"    invoke-interface {{v0}}, {ui_call}\n\n"
+                        f"    move-result-object v0\n\n"
+                        f"    if-eqz v0, :onyx_le_rc_end\n\n"
+                        f"    sget-object v1, {rf_field}\n\n"
+                        f"    invoke-interface {{v0, v1}}, {add_call}\n\n"
+                        f"    :onyx_le_rc_end\n"
+                        f"    return-void\n"
+                        f".end method\n\n"
+                        f".method public onRenderEngineDestroy()V\n"
+                        f"    .locals 2\n\n"
+                        f"    invoke-super {{p0}}, {base_cls}->onRenderEngineDestroy()V\n\n"
+                        f"    iget-object v0, p0, {cb_field}\n\n"
+                        f"    if-eqz v0, :onyx_le_rd_end\n\n"
+                        f"    invoke-interface {{v0}}, {ui_call}\n\n"
+                        f"    move-result-object v0\n\n"
+                        f"    if-eqz v0, :onyx_le_rd_end\n\n"
+                        f"    sget-object v1, {rf_field}\n\n"
+                        f"    invoke-interface {{v0, v1}}, {rm_call}\n\n"
+                        f"    :onyx_le_rd_end\n"
+                        f"    return-void\n"
+                        f".end method\n"
+                    )
+                    ws.write(lm_path, lm_txt + renderer_methods)
+                    leg_mod_note = f" + FilterRenderer({rf_field}) in LegendaryModule"
+        else:
+            leg_mod_note = " + FilterRenderer(already)"
+
+    # 4. Patch Camera2Module.updateFilter()V
+    c2m_hits = ws.find_files_containing('"setEffectFilter: "', 'Camera2Module;->updateFilter(II)V')
+    for p in c2m_hits:
+        text = ws.read(p)
+        m_meth = re.search(
+            r'(\.method public updateFilter\(\)V\n(?:(?!\.end method)[\s\S])*?\.end method)',
+            text,
+        )
+        if not m_meth:
+            continue
+        body = m_meth.group(1)
+        if "# onyx-leica-essential-lut" in body:
+            return True, f"Leica Essential LUT bridge in {p.relative_to(ws.root)}(already){leg_mod_note}"
+
+        m_mod = re.search(r'iget\s+v\d+,\s+p0,\s+(L[^;]+;->mModuleIndex:I)', body)
+        m_repo = re.search(
+            r'(invoke-static \{\}, L[^;]+;->\w+\(\)L[^;]+;)\s+'
+            r'move-result-object v\d+\s+'
+            r'const-class v\d+, L[^;]+;\s+'
+            r'invoke-virtual \{v\d+, v\d+\}, (L[^;]+;->\w+\(Ljava/lang/Class;\)Ljava/lang/Object;)',
+            body,
+        )
+        m_call = re.search(
+            r'(invoke-virtual \{p0, (v\d+), (v\d+)\}, Lcom/android/camera/module/Camera2Module;->updateFilter\(II\)V)',
+            body,
+        )
+        if not (m_mod and m_repo and m_call):
+            return False, "Failed to match updateFilter() anchors in Camera2Module"
+
+        mod_field = m_mod.group(1)
+        repo_call = m_repo.group(1)
+        get_call = m_repo.group(2)
+        v_fid, v_deg = m_call.group(2), m_call.group(3)
+        scratch = [f"v{i}" for i in range(10) if f"v{i}" not in (v_fid, v_deg)][:3]
+        s0, s1, s2 = scratch
+
+        inject = (
+            f"    # onyx-leica-essential-lut\n"
+            f"    iget {s0}, p0, {mod_field}\n\n"
+            f"    const/16 {s1}, 0x100\n\n"
+            f"    if-ne {s0}, {s1}, :onyx_le_done\n\n"
+            f"    {repo_call}\n\n"
+            f"    move-result-object {s0}\n\n"
+            f"    const-class {s2}, {leg_cls}\n\n"
+            f"    invoke-virtual {{{s0}, {s2}}}, {get_call}\n\n"
+            f"    move-result-object {s0}\n\n"
+            f"    check-cast {s0}, {leg_cls}\n\n"
+            f"    if-eqz {s0}, :onyx_le_done\n\n"
+            f"    invoke-virtual {{{s0}, {s1}}}, Lcom/android/camera/data/data/c;->getComponentValue(I)Ljava/lang/String;\n\n"
+            f"    move-result-object {s0}\n\n"
+            f"    const-string {s1}, \"M3\"\n\n"
+            f"    invoke-virtual {{{s1}, {s0}}}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n\n"
+            f"    move-result {s1}\n\n"
+            f"    if-eqz {s1}, :onyx_le_chk_m9\n\n"
+            f"    const {v_fid}, {hex(fid_m3)}\n\n"
+            f"    const/16 {v_deg}, 0x64\n\n"
+            f"    goto :onyx_le_done\n\n"
+            f"    :onyx_le_chk_m9\n"
+            f"    const-string {s1}, \"M9\"\n\n"
+            f"    invoke-virtual {{{s1}, {s0}}}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n\n"
+            f"    move-result {s1}\n\n"
+            f"    if-eqz {s1}, :onyx_le_m10r\n\n"
+            f"    const {v_fid}, {hex(fid_m9)}\n\n"
+            f"    const/16 {v_deg}, 0x64\n\n"
+            f"    goto :onyx_le_done\n\n"
+            f"    :onyx_le_m10r\n"
+            f"    const {v_fid}, {hex(fid_m10r)}\n\n"
+            f"    const/16 {v_deg}, 0x64\n\n"
+            f"    :onyx_le_done\n"
+            f"    {m_call.group(1)}"
+        )
+        new_body = body[: m_call.start()] + inject + body[m_call.end() :]
+        ws.write(p, text[: m_meth.start(1)] + new_body + text[m_meth.end(1) :])
+        return True, (
+            f"Leica Essential LUT bridge in {p.relative_to(ws.root)} "
+            f"(leg={leg_cls}, M3={hex(fid_m3)}, M9={hex(fid_m9)}, M10R={hex(fid_m10r)})"
+        )
+    return False, "Camera2Module.updateFilter()V not found"
+
+
+def patch_compat_fix_portrait_style_npe(ws: SmaliWorkspace):
+    """
+    Fix NullPointerException in FragmentBeauty.initView() when opening Portrait Style
+    (e.g. Fastshot / Street mode 225 / 0xe1) before ComponentRunningShine's displayed
+    tab list field (e0 in Mi18 6.8 / i0 in Nezha 6.7) has been populated:
+      1. In ComponentRunningShine.<init>: initialize the displayed list field to
+         Collections.emptyList() so early readers never hit NPE.
+      2. In ComponentRunningShine.<setItems>(ILjava/util/List;Ljava/lang/String;)V:
+         if p2 is null or empty, fall back to super.mItems (or Collections.emptyList()
+         if mItems is also null), and if p3 is null preserve the current type field.
+    """
+    hits = ws.find_files_containing(
+        "isSupportFrontSuperNightBeauty",
+        ".super Lcom/android/camera/data/data/c;",
+    )
+    if not hits:
+        return False, "ComponentRunningShine smali not found"
+
+    p = hits[0]
+    text = ws.read(p)
+    if ":onyx_shine_fallback" in text:
+        return True, f"already patched ({p.relative_to(ws.root)})"
+
+    m_f0 = re.search(
+        r'(\.method public final \w+\(ILjava/util/List;Ljava/lang/String;\)V\n'
+        r'    \.locals (\d+)\n\n'
+        r'    iput-object p2, p0, (L[^;]+;)->(\w+):Ljava/util/List;\n\n'
+        r'    iput-object p3, p0, \3->(\w+):Ljava/lang/String;)',
+        text,
+    )
+    if not m_f0:
+        return False, f"f0(ILjava/util/List;Ljava/lang/String;)V not found in {p.relative_to(ws.root)}"
+
+    orig_header = m_f0.group(1)
+    orig_locals = int(m_f0.group(2))
+    new_locals = max(orig_locals, 1)
+    cls_desc = m_f0.group(3)
+    list_field = m_f0.group(4)
+    type_field = m_f0.group(5)
+
+    patched_header = (
+        orig_header.split("\n")[0] + "\n"
+        f"    .locals {new_locals}\n\n"
+        f"    if-eqz p2, :onyx_shine_fallback\n\n"
+        f"    invoke-interface {{p2}}, Ljava/util/List;->isEmpty()Z\n\n"
+        f"    move-result v0\n\n"
+        f"    if-eqz v0, :onyx_shine_ok\n\n"
+        f"    :onyx_shine_fallback\n"
+        f"    iget-object p2, p0, Lcom/android/camera/data/data/c;->mItems:Ljava/util/List;\n\n"
+        f"    if-nez p2, :onyx_shine_ok\n\n"
+        f"    invoke-static {{}}, Ljava/util/Collections;->emptyList()Ljava/util/List;\n\n"
+        f"    move-result-object p2\n\n"
+        f"    :onyx_shine_ok\n"
+        f"    if-nez p3, :onyx_shine_type_ok\n\n"
+        f"    iget-object p3, p0, {cls_desc}->{type_field}:Ljava/lang/String;\n\n"
+        f"    :onyx_shine_type_ok\n"
+        f"    iput-object p2, p0, {cls_desc}->{list_field}:Ljava/util/List;\n\n"
+        f"    iput-object p3, p0, {cls_desc}->{type_field}:Ljava/lang/String;"
+    )
+    new_text = text[: m_f0.start(1)] + patched_header + text[m_f0.end(1) :]
+
+    # Also initialize list_field to Collections.emptyList() at the end of <init>
+    m_init = re.search(
+        r'(\.method public constructor <init>\([^\n]*\n(?:(?!\.end method)[\s\S])*?)(    return-void\n\.end method)',
+        new_text,
+    )
+    init_note = "no-init"
+    if m_init:
+        init_body = m_init.group(1)
+        m_loc = re.search(r'\.locals (\d+)', init_body)
+        if m_loc and int(m_loc.group(1)) == 0:
+            init_body = init_body.replace(".locals 0", ".locals 1", 1)
+        init_inject = (
+            f"    invoke-static {{}}, Ljava/util/Collections;->emptyList()Ljava/util/List;\n\n"
+            f"    move-result-object v0\n\n"
+            f"    iput-object v0, p0, {cls_desc}->{list_field}:Ljava/util/List;\n\n"
+        )
+        new_text = (
+            new_text[: m_init.start(1)]
+            + init_body
+            + init_inject
+            + m_init.group(2)
+            + new_text[m_init.end(2) :]
+        )
+        init_note = "init+f0"
+
+    ws.write(p, new_text)
+    return True, f"Portrait Style NPE guard ({init_note}) in {p.relative_to(ws.root)} ({cls_desc}->{list_field})"
+
+
+def patch_compat_unlock_dual_video_4k60(ws: SmaliWorkspace):
+    """
+    Unlock 4K 60fps (0x83c) and 1080p 60fps (0x63c) in Dual Video (mode 0xcc):
+      1. ComponentConfigVideoQuality::reInit (0xcc branch): add 0x83c and 0x63c
+         to the supported quality+fps list when Dual Video 4K is enabled.
+      2. DualVideoModuleBase.updateFpsRange(): dynamically select 60fps (0x3c)
+         or 30fps (0x1e) from ComponentConfigVideoQuality.getComponentValue(0xcc)
+         instead of hardcoding 30fps.
+      3. MiRecorder constructor: override CamcorderProfile.videoFrameRate to 60
+         when Dual Video 60fps is selected.
+    """
+    notes = []
+
+    q_hits = ws.find_files_containing("ComponentConfigVideoQuality::reInit", "0x81e")
+    for p in q_hits:
+        t = ws.read(p)
+        m_reinit = re.search(r'(\.method[^\n]*\(IIIL[^;]+;\)V\n[\s\S]*?\.end method)', t)
+        if not m_reinit:
+            continue
+        body = m_reinit.group(1)
+        m_cc = re.search(r'const/16 (v\d+), 0xcc\s+const/16 (v\d+), 0x81e\s+if-eq v\d+, \1, (:cond_\w+)', body)
+        if not m_cc:
+            continue
+        v_81e, lbl = m_cc.group(2), m_cc.group(3)
+        lbl_pos = body.find(f"\n    {lbl}\n")
+        if lbl_pos == -1:
+            continue
+        sub = body[lbl_pos : lbl_pos + 1200]
+        if "0x83c" in sub:
+            notes.append(f"QualityList={p.relative_to(ws.root)}(already)")
+            break
+        pat_add = re.compile(
+            rf'(invoke-static \{{{v_81e}\}}, Ljava/lang/Integer;->valueOf\(I\)Ljava/lang/Integer;\s+'
+            r'move-result-object (v\d+)\s+'
+            r'invoke-virtual \{(v\d+), \2\}, Ljava/util/ArrayList;->add\(Ljava/lang/Object;\)Z\s+)'
+        )
+        ma = pat_add.search(sub)
+        if ma:
+            v_tmp, v_list = ma.group(2), ma.group(3)
+            # Raise max FPS limits (x1$a->d for 1080p, x1$a->e for 4K) from v10 (0x1e=30) to 0x3c (60)
+            # so ComponentConfigVideoQuality.l() and C() keep 0x83c & 0x63c instead of filtering them out.
+            pat_max_fps = re.compile(
+                r'(iput v9, (v\d+), (L[^;]+;)->b:I\s+)'
+                r'iput (v\d+), \2, \3->d:I\s+'
+                r'iput \4, \2, \3->e:I'
+            )
+            sub_patched = pat_max_fps.sub(
+                r'\g<1>const/16 v1, 0x3c\n\n    iput v1, \g<2>, \g<3>->d:I\n\n    iput v1, \g<2>, \g<3>->e:I',
+                sub,
+                count=1,
+            )
+            if sub_patched != sub:
+                body = body[:lbl_pos] + sub_patched + body[lbl_pos + len(sub) :]
+                ma = pat_add.search(body[lbl_pos : lbl_pos + 1400])
+            inject = (
+                f"const/16 {v_tmp}, 0x83c\n\n"
+                f"    invoke-static {{{v_tmp}}}, Ljava/lang/Integer;->valueOf(I)Ljava/lang/Integer;\n\n"
+                f"    move-result-object {v_tmp}\n\n"
+                f"    invoke-virtual {{{v_list}, {v_tmp}}}, Ljava/util/ArrayList;->add(Ljava/lang/Object;)Z\n\n"
+                f"    const/16 {v_tmp}, 0x63c\n\n"
+                f"    invoke-static {{{v_tmp}}}, Ljava/lang/Integer;->valueOf(I)Ljava/lang/Integer;\n\n"
+                f"    move-result-object {v_tmp}\n\n"
+                f"    invoke-virtual {{{v_list}, {v_tmp}}}, Ljava/util/ArrayList;->add(Ljava/lang/Object;)Z\n\n    "
+            )
+            ins_abs = lbl_pos + ma.end()
+            new_body = body[:ins_abs] + inject + body[ins_abs:]
+            ws.write(p, t[: m_reinit.start(1)] + new_body + t[m_reinit.end(1) :])
+            notes.append(f"QualityList={p.relative_to(ws.root)}(+0x83c,+0x63c)")
+            break
+
+    dv_hits = ws.find_files_containing("getFrontPreviewSize", "updateFpsRange")
+    db_get_call = None
+    for p in dv_hits:
+        t = ws.read(p)
+        m_back = re.search(
+            r'invoke-static \{\}, (L[^;]+;)->(\w+)\(\)(L[^;]+;)\s+'
+            r'move-result-object v\d+\s+'
+            r'const-class v\d+, (L[^;]+;)\s+'
+            r'invoke-virtual \{v\d+, v\d+\}, (L[^;]+;)->(\w+)\(Ljava/lang/Class;\)Ljava/lang/Object;',
+            t,
+        )
+        if m_back:
+            db_get_call = (
+                m_back.group(1),
+                m_back.group(2),
+                m_back.group(3),
+                m_back.group(5),
+                m_back.group(6),
+                m_back.group(4),
+            )
+        m_fps = re.search(r'(\.method[^\n]*updateFpsRange\(\)V\n[\s\S]*?\.end method)', t)
+        if not (m_fps and db_get_call):
+            continue
+        fbody = m_fps.group(1)
+        if '",60"' in fbody:
+            notes.append(f"FpsRange={p.relative_to(ws.root)}(already)")
+            break
+        g_cls, g_m, db_cls, x_cls, x_m, k0_cls = db_get_call
+        pat_30 = re.compile(
+            r'const/16 v0, 0x1e(\s+invoke-static \{v0\}, Ljava/lang/Integer;->valueOf\(I\)Ljava/lang/Integer;)'
+        )
+        m30 = pat_30.search(fbody)
+        if m30:
+            dyn_fps = (
+                f"invoke-static {{}}, {g_cls}->{g_m}(){db_cls}\n\n"
+                f"    move-result-object v0\n\n"
+                f"    const-class v1, {k0_cls}\n\n"
+                f"    invoke-virtual {{v0, v1}}, {x_cls}->{x_m}(Ljava/lang/Class;)Ljava/lang/Object;\n\n"
+                f"    move-result-object v0\n\n"
+                f"    check-cast v0, {k0_cls}\n\n"
+                f"    const/16 v1, 0xcc\n\n"
+                f"    invoke-virtual {{v0, v1}}, {k0_cls}->getComponentValue(I)Ljava/lang/String;\n\n"
+                f"    move-result-object v0\n\n"
+                f"    const/16 v1, 0x1e\n\n"
+                f"    if-eqz v0, :cond_dv_fps_done\n\n"
+                f"    const-string v2, \",60\"\n\n"
+                f"    invoke-virtual {{v0, v2}}, Ljava/lang/String;->endsWith(Ljava/lang/String;)Z\n\n"
+                f"    move-result v0\n\n"
+                f"    if-eqz v0, :cond_dv_fps_done\n\n"
+                f"    const/16 v1, 0x3c\n\n"
+                f"    :cond_dv_fps_done\n"
+                f"    move v0, v1"
+                + m30.group(1)
+            )
+            new_fbody = fbody[: m30.start()] + dyn_fps + fbody[m30.end() :]
+            ws.write(p, t[: m_fps.start(1)] + new_fbody + t[m_fps.end(1) :])
+            notes.append(f"FpsRange={p.relative_to(ws.root)}(dynamic 30/60)")
+            break
+
+    if db_get_call:
+        g_cls, g_m, db_cls, x_cls, x_m, k0_cls = db_get_call
+        rec_hits = ws.find_files_containing("MiRecorder ctor: id=", "fetchCamcorderProfileQuality: ")
+        for p in rec_hits:
+            t = ws.read(p)
+            if '",60"' in t:
+                notes.append(f"MiRecorder={p.relative_to(ws.root)}(already)")
+                break
+            pat_prof = re.compile(
+                r'(invoke-static \{v\d+, v\d+\}, Landroid/media/CamcorderProfile;->get\(II\)Landroid/media/CamcorderProfile;\s+'
+                r'move-result-object (v\d+)\s+'
+                r'iput-object \2, v\d+, L[^;]+;->\w+:Landroid/media/CamcorderProfile;\s+)'
+            )
+            mp = pat_prof.search(t)
+            if mp:
+                v_prof = mp.group(2)
+                inject_rec = (
+                    f"{mp.group(1)}"
+                    f"invoke-static {{}}, {g_cls}->{g_m}(){db_cls}\n\n"
+                    f"    move-result-object v10\n\n"
+                    f"    const-class v12, {k0_cls}\n\n"
+                    f"    invoke-virtual {{v10, v12}}, {x_cls}->{x_m}(Ljava/lang/Class;)Ljava/lang/Object;\n\n"
+                    f"    move-result-object v10\n\n"
+                    f"    check-cast v10, {k0_cls}\n\n"
+                    f"    const/16 v12, 0xcc\n\n"
+                    f"    invoke-virtual {{v10, v12}}, {k0_cls}->getComponentValue(I)Ljava/lang/String;\n\n"
+                    f"    move-result-object v10\n\n"
+                    f"    if-eqz v10, :cond_dv_rec_fps_done\n\n"
+                    f"    const-string v12, \",60\"\n\n"
+                    f"    invoke-virtual {{v10, v12}}, Ljava/lang/String;->endsWith(Ljava/lang/String;)Z\n\n"
+                    f"    move-result v10\n\n"
+                    f"    if-eqz v10, :cond_dv_rec_fps_done\n\n"
+                    f"    const/16 v10, 0x3c\n\n"
+                    f"    iput v10, {v_prof}, Landroid/media/CamcorderProfile;->videoFrameRate:I\n\n"
+                    f"    :cond_dv_rec_fps_done\n    "
+                )
+                t = t[: mp.start()] + inject_rec + t[mp.end() :]
+                ws.write(p, t)
+                notes.append(f"MiRecorder={p.relative_to(ws.root)}(60fps)")
+                break
+
+    if not notes:
+        return True, "DualVideo 4K60 targets not present (skipped)"
+    return True, ", ".join(notes)
 
 
 
@@ -2783,27 +3889,29 @@ def patch_compat_m3e_adaptive_icon(ws: SmaliWorkspace):
 def patch_compat_pro_2x_isz_pill(ws: SmaliWorkspace):
     """
     Enable 2x In-Sensor Zoom (ISZ) quick-zoom pill in Rear Pro Photo (0xa7) & Pro Video (0xb4)
-    by bypassing the Te/b;->N1()Z gate in Zoom2:DataSource (Tl/d;->b(I)[F).
+    by dynamically bypassing the wrapper feature gate in Zoom2:DataSource (method (I)[F -> [1.0f, 2.0f]).
     """
-    hits = ws.find_files_containing('"Zoom2:DataSource"', "->N1()Z")
+    hits = ws.find_files_containing('"Zoom2:DataSource"', "0x40000000")
     for p in hits:
         ftxt = ws.read(p)
-        m_b = re.search(r'(\.method public final b\(I\)\[F[\s\S]*?\.end method)', ftxt)
+        m_b = re.search(r'(\.method public (?:final )?\w+\(I\)\[F[\s\S]*?\.end method)', ftxt)
         if not m_b:
             continue
         body = m_b.group(1)
+        if "0x40000000" not in body:
+            continue
         pat = re.compile(
-            r'invoke-virtual \{(v\d+)\}, ' + re.escape(ws.wrapper_cls) + r'->N1\(\)Z\s+move-result \1'
+            r'invoke-virtual \{(v\d+)\}, ' + re.escape(ws.wrapper_cls) + r'->\w+\(\)Z\s+move-result \1'
         )
         m_call = pat.search(body)
         if not m_call:
-            if "const/4 v1, 0x1" in body and "0x40000000" in body:
+            if re.search(r'const/4 v\d+, 0x1\s+const/high16 v\d+, 0x3f800000', body):
                 return True, f"already patched ({p.relative_to(ws.root)})"
             continue
         new_body = pat.sub(lambda m: f"const/4 {m.group(1)}, 0x1", body, count=1)
         ws.write(p, ftxt[: m_b.start(1)] + new_body + ftxt[m_b.end(1) :])
         return True, f"enabled 2x ISZ pill in {p.relative_to(ws.root)}"
-    return False, "Could not locate Zoom2:DataSource b(I)[F"
+    return False, "Could not locate Zoom2:DataSource (I)[F [1.0f, 2.0f] gate"
 
 
 def patch_version_suffix(root: Path, suffix: str):
@@ -3103,6 +4211,276 @@ def patch_watermark_live_preview_button(ws: SmaliWorkspace):
     if not render_hooked:
         return False, "FragmentWatermarkPreview render callable not found"
 
+    # 5. Native TopConfigItem & Top Panel Editor integration (0x1e60 / 7776)
+    # 5a. Install vector drawables + string resource
+    res_drawable_dir = ws.root / "res" / "drawable"
+    res_drawable_dir.mkdir(parents=True, exist_ok=True)
+    ic_off_xml = """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="40.0dip"
+    android:height="40.0dip"
+    android:viewportWidth="40.0"
+    android:viewportHeight="40.0">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12.5,10.5 L27.5,10.5 C28.6,10.5 29.5,11.4 29.5,12.5 L29.5,27.5 C29.5,28.6 28.6,29.5 27.5,29.5 L12.5,29.5 C11.4,29.5 10.5,28.6 10.5,27.5 L10.5,12.5 C10.5,11.4 11.4,10.5 12.5,10.5 Z" />
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.4"
+        android:pathData="M11.1,24.4 L28.9,24.4" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M13.5,26.2 L21.0,26.2 C21.45,26.2 21.8,26.55 21.8,27.0 C21.8,27.45 21.45,27.8 21.0,27.8 L13.5,27.8 C13.05,27.8 12.7,27.45 12.7,27.0 C12.7,26.55 13.05,26.2 13.5,26.2 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M25.6,27.0 m-1.15,0 a1.15,1.15 0 1,0 2.3,0 a1.15,1.15 0 1,0 -2.3,0" />
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.4"
+        android:strokeLineCap="round"
+        android:pathData="M13.6,13.6 L16.6,13.6 M13.6,13.6 L13.6,16.6" />
+</vector>
+"""
+    ic_on_xml = """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="40.0dip"
+    android:height="40.0dip"
+    android:viewportWidth="40.0"
+    android:viewportHeight="40.0">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFCE1B"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12.5,10.5 L27.5,10.5 C28.6,10.5 29.5,11.4 29.5,12.5 L29.5,27.5 C29.5,28.6 28.6,29.5 27.5,29.5 L12.5,29.5 C11.4,29.5 10.5,28.6 10.5,27.5 L10.5,12.5 C10.5,11.4 11.4,10.5 12.5,10.5 Z" />
+    <path
+        android:strokeColor="#FFFFCE1B"
+        android:strokeWidth="1.4"
+        android:pathData="M11.1,24.4 L28.9,24.4" />
+    <path
+        android:fillColor="#FFFFCE1B"
+        android:pathData="M13.5,26.2 L21.0,26.2 C21.45,26.2 21.8,26.55 21.8,27.0 C21.8,27.45 21.45,27.8 21.0,27.8 L13.5,27.8 C13.05,27.8 12.7,27.45 12.7,27.0 C12.7,26.55 13.05,26.2 13.5,26.2 Z" />
+    <path
+        android:fillColor="#FFFFCE1B"
+        android:pathData="M25.6,27.0 m-1.15,0 a1.15,1.15 0 1,0 2.3,0 a1.15,1.15 0 1,0 -2.3,0" />
+    <path
+        android:strokeColor="#FFFFCE1B"
+        android:strokeWidth="1.4"
+        android:strokeLineCap="round"
+        android:pathData="M13.6,13.6 L16.6,13.6 M13.6,13.6 L13.6,16.6" />
+</vector>
+"""
+    (res_drawable_dir / "ic_onyx_wm_preview_off.xml").write_text(ic_off_xml, encoding="utf-8")
+    (res_drawable_dir / "ic_onyx_wm_preview_on.xml").write_text(ic_on_xml, encoding="utf-8")
+
+    strings_xml = ws.root / "res" / "values" / "strings.xml"
+    if strings_xml.exists():
+        stxt = strings_xml.read_text(encoding="utf-8")
+        if 'name="onyx_wm_preview_title"' not in stxt:
+            stxt = stxt.replace(
+                "</resources>",
+                '    <string name="onyx_wm_preview_title">Watermark preview</string>\n</resources>',
+                1,
+            )
+            strings_xml.write_text(stxt, encoding="utf-8")
+
+    def _desc_to_dot(desc: str) -> str:
+        return desc.strip()[1:-1].replace("/", ".")
+
+    def _find_smali_for_desc(desc: str):
+        rel = desc.strip()[1:-1] + ".smali"
+        hits = list(ws.root.glob(f"smali*/{rel}"))
+        return hits[0] if hits else None
+
+    # 5b. Discover TopConfigItemUtil factory & TopConfigItem classes
+    top_util_file = None
+    top_item_desc = None
+    top_builder_desc = None
+    res_updater_desc = None
+    extra_res_updater_desc = None
+    top_res_desc = None
+    extra_res_desc = None
+
+    for cand in ws.find_files_containing("Illegal config item: "):
+        t = ws.read(cand)
+        if '"TopConfigItemUtil"' not in t:
+            continue
+        m_d = re.search(
+            r"(\.method public static \w+\(I\)(L[^;]+;)\n\s+\.locals \d+\n)([\s\S]{0,600}?sparse-switch p0, :sswitch_data_0[\s\S]{0,600}?Illegal config item: )",
+            t,
+        )
+        if not m_d:
+            continue
+        top_util_file = cand
+        top_item_desc = m_d.group(2)
+        m_b = re.search(r"new-instance \w+, (L[^;]+\$[^;]+;)", m_d.group(0))
+        if not m_b:
+            # Look slightly further after Illegal config item
+            tail = t[m_d.end():m_d.end() + 800]
+            m_b = re.search(r"new-instance \w+, (L[^;]+\$[^;]+;)", tail)
+        if m_b:
+            top_builder_desc = m_b.group(1)
+        if top_builder_desc:
+            p_b = _find_smali_for_desc(top_builder_desc)
+            if p_b:
+                tb = ws.read(p_b)
+                m_c = re.search(r"\.field public c:(L[^;]+;)", tb)
+                m_d_f = re.search(r"\.field public d:(L[^;]+;)", tb)
+                if m_c:
+                    res_updater_desc = m_c.group(1)
+                if m_d_f:
+                    extra_res_updater_desc = m_d_f.group(1)
+        if res_updater_desc:
+            p_ru = _find_smali_for_desc(res_updater_desc)
+            if p_ru:
+                m_r = re.search(r"\.method public abstract \w+\(I\)(L[^;]+;)", ws.read(p_ru))
+                if m_r:
+                    top_res_desc = m_r.group(1)
+        if extra_res_updater_desc:
+            p_eru = _find_smali_for_desc(extra_res_updater_desc)
+            if p_eru:
+                m_er = re.search(r"\.method public abstract \w+\(I\)(L[^;]+;)", ws.read(p_eru))
+                if m_er:
+                    extra_res_desc = m_er.group(1)
+
+        if all([top_item_desc, top_builder_desc, res_updater_desc, extra_res_updater_desc, top_res_desc, extra_res_desc]):
+            if "WatermarkPreviewOverlay;->createNativeTopConfigItem" not in t:
+                inject = (
+                    "\n    const/16 v0, 0x1e60\n\n"
+                    "    if-ne p0, v0, :cond_onyx_not_wm_preview\n\n"
+                    "    invoke-static {}, Lcom/onyx/port/WatermarkPreviewOverlay;->createNativeTopConfigItem()Ljava/lang/Object;\n\n"
+                    "    move-result-object v0\n\n"
+                    f"    check-cast v0, {top_item_desc}\n\n"
+                    "    return-object v0\n\n"
+                    "    :cond_onyx_not_wm_preview\n"
+                )
+                new_t = t[: m_d.end(1)] + inject + t[m_d.end(1) :]
+                ws.write(cand, new_t)
+            notes.append(f"topUtil={cand.relative_to(ws.root)}({top_item_desc})")
+            break
+
+    # 5b2. Ensure default no-arg <init>()V exists on R8-inlined data classes
+    #      (ComponentDataItem, TopItemResource, ExtraTopItemResource) so Java reflection works
+    def _ensure_noarg_ctor(desc: str):
+        sp = _find_smali_for_desc(desc)
+        if not sp:
+            return
+        st = ws.read(sp)
+        if ".method public constructor <init>()V" in st:
+            return
+        ctor_block = (
+            "\n# direct methods\n"
+            ".method public constructor <init>()V\n"
+            "    .locals 0\n\n"
+            "    invoke-direct {p0}, Ljava/lang/Object;-><init>()V\n\n"
+            "    return-void\n"
+            ".end method\n"
+        )
+        ws.write(sp, st.rstrip() + "\n" + ctor_block)
+
+    if top_res_desc:
+        _ensure_noarg_ctor(top_res_desc)
+    if extra_res_desc:
+        _ensure_noarg_ctor(extra_res_desc)
+    _ensure_noarg_ctor("Lcom/android/camera/data/data/d;")
+
+    # 5b3. Hook TopEditorHelper.isUnsupported(I, ArrayList)Z so 0x1e60 is never dropped/replaced with 0xd8
+    for cand in ws.find_files_containing("TopEditorHelper"):
+        t = ws.read(cand)
+        if "WatermarkPreviewOverlay" in t or ":cond_onyx_not_wm_i" in t:
+            continue
+        m_i = re.search(
+            r"(\.method public static final \w+\(ILjava/util/ArrayList;\)Z\n\s+\.locals \d+\n)([\s\S]{0,400}?const/16 p1, 0xc5[\s\S]{0,120}?const/16 p1, 0xd8)",
+            t,
+        )
+        if m_i:
+            ins_i = (
+                "\n    const/16 v0, 0x1e60\n\n"
+                "    if-ne p0, v0, :cond_onyx_not_wm_i\n\n"
+                "    const/4 p0, 0x0\n\n"
+                "    return p0\n\n"
+                "    :cond_onyx_not_wm_i\n"
+            )
+            t = t[: m_i.end(1)] + ins_i + t[m_i.end(1) :]
+            ws.write(cand, t)
+            notes.append(f"topHelper={cand.relative_to(ws.root)}")
+            break
+
+    # 5c. Patch ComponentGlobalConfigItemList (Edit screen + saved list merge)
+    comp_list_hooked = False
+    if all([top_item_desc, top_builder_desc, res_updater_desc, extra_res_updater_desc, top_res_desc, extra_res_desc]):
+        # Inject discovered dot-notation class names into compiled WatermarkPreviewOverlay.smali
+        wm_smalis = list(ws.root.glob("smali*/com/onyx/port/WatermarkPreviewOverlay.smali"))
+        for wm_s in wm_smalis:
+            wt = ws.read(wm_s)
+            wt = wt.replace("__ONYX_TOP_ITEM_CLS__", _desc_to_dot(top_item_desc))
+            wt = wt.replace("__ONYX_TOP_BUILDER_CLS__", _desc_to_dot(top_builder_desc))
+            wt = wt.replace("__ONYX_TOP_RES_UPDATER_CLS__", _desc_to_dot(res_updater_desc))
+            wt = wt.replace("__ONYX_EXTRA_RES_UPDATER_CLS__", _desc_to_dot(extra_res_updater_desc))
+            wt = wt.replace("__ONYX_TOP_RES_CLS__", _desc_to_dot(top_res_desc))
+            wt = wt.replace("__ONYX_EXTRA_RES_CLS__", _desc_to_dot(extra_res_desc))
+            ws.write(wm_s, wt)
+
+        for cand in ws.find_files_containing("ComponentGlobalConfigItemList"):
+            t = ws.read(cand)
+            if '"addWatermarkItem"' not in t:
+                continue
+            modified = False
+            # Hook Y(ArrayList, Z) entry (ensureTopItemInList) + switch (addEditComponentDataItem)
+            if "WatermarkPreviewOverlay;->ensureTopItemInList" not in t:
+                m_y_entry = re.search(
+                    r"(\.method public final \w+\(Ljava/util/ArrayList;Z\)V\n\s+\.locals \d+\n\n\s+invoke-static \{p1\}, L[^;]+;->\w+\(Ljava/util/ArrayList;\)Ljava/util/ArrayList;\n\n\s+move-result-object p1\n)",
+                    t,
+                )
+                if m_y_entry:
+                    ins_entry = (
+                        "\n    iget v0, p0, Lcom/android/camera/data/data/c;->mCurrentMode:I\n\n"
+                        "    invoke-static {p1, v0}, Lcom/onyx/port/WatermarkPreviewOverlay;->ensureTopItemInList(Ljava/util/List;I)V\n"
+                    )
+                    t = t[: m_y_entry.end(1)] + ins_entry + t[m_y_entry.end(1) :]
+                    modified = True
+
+            if "WatermarkPreviewOverlay;->addEditComponentDataItem" not in t:
+                m_y_sw = re.search(
+                    r'(    invoke-virtual \{v3\}, Ljava/lang/Number;->intValue\(\)I\n\n    move-result v3\n)([\s\S]{0,350}?"addWatermarkItem")',
+                    t,
+                )
+                if m_y_sw:
+                    ins_sw = (
+                        "\n    const/16 v4, 0x1e60\n\n"
+                        "    if-ne v3, v4, :cond_onyx_not_wm_edit_item\n\n"
+                        "    invoke-static {v0}, Lcom/onyx/port/WatermarkPreviewOverlay;->addEditComponentDataItem(Ljava/util/List;)V\n\n"
+                        "    goto :goto_1\n\n"
+                        "    :cond_onyx_not_wm_edit_item\n"
+                    )
+                    t = t[: m_y_sw.end(1)] + ins_sw + t[m_y_sw.end(1) :]
+                    modified = True
+
+            # Hook U(I)List (getData) so existing users' saved Top Panel automatically gets 0x1e60 once
+            if "WatermarkPreviewOverlay;->ensureTopItemInSavedList" not in t:
+                m_u = re.search(
+                    r'("getData value = "[\s\S]{0,2500}?invoke-static \{p0\}, L[^;]+;->\w+\(Ljava/util/ArrayList;\)Ljava/util/ArrayList;\n\n    move-result-object p0\n)(\n    return-object p0\n\.end method)',
+                    t,
+                )
+                if m_u:
+                    ins_u = "\n    invoke-static {p0}, Lcom/onyx/port/WatermarkPreviewOverlay;->ensureTopItemInSavedList(Ljava/util/List;)V\n"
+                    t = t[: m_u.end(1)] + ins_u + t[m_u.end(1) :]
+                    modified = True
+
+            if modified:
+                ws.write(cand, t)
+                comp_list_hooked = True
+                notes.append(f"topEditor={cand.relative_to(ws.root)}")
+                break
+
+    if not comp_list_hooked:
+        notes.append("topEditor=fallback_overlay")
+
     return True, ", ".join(notes)
 
 
@@ -3122,6 +4500,7 @@ PATCH_FUNCS = {
     "compat_google_photos_gallery": patch_compat_google_photos_gallery,
     "compat_fresh_thumbnail": patch_compat_fresh_thumbnail,
     "compat_leica_limited_toast": patch_compat_leica_limited_toast,
+    "compat_unlock_track_focus": patch_compat_unlock_track_focus,
     "compat_fix_50mp_blob_buffer": patch_compat_fix_50mp_blob_buffer,
     "compat_fix_ultrahdr_when_hdr_off": patch_compat_fix_ultrahdr_when_hdr_off,
     "compat_disable_telemetry_and_push": patch_compat_disable_telemetry_and_push,
@@ -3129,6 +4508,11 @@ PATCH_FUNCS = {
     "compat_pro_video_lut_without_log": patch_compat_pro_video_lut_without_log,
     "compat_pro_2x_isz_pill": patch_compat_pro_2x_isz_pill,
     "compat_m3e_adaptive_icon": patch_compat_m3e_adaptive_icon,
+    "compat_fix_dual_video_4k_front": patch_compat_fix_dual_video_4k_front,
+    "compat_unlock_dual_video_4k60": patch_compat_unlock_dual_video_4k60,
+    "compat_fix_fastshot_camera_id": patch_compat_fix_fastshot_camera_id,
+    "compat_fix_leica_essential_lut": patch_compat_fix_leica_essential_lut,
+    "compat_fix_portrait_style_npe": patch_compat_fix_portrait_style_npe,
     "leitz_force_lcc_theme": patch_leitz_force_lcc_theme,
     "leica_cloud_filter_device": patch_leica_cloud_filter_device,
     "leica_cloud_filter_custom_json": patch_leica_cloud_filter_custom_json,
