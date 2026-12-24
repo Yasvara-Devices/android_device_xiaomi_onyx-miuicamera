@@ -14,6 +14,7 @@ public class Preference {
     public String __SYM_KEY__;
     public boolean __SYM_PERSISTENT__;
     public d __SYM_ONCLICK__;
+    public android.graphics.drawable.Drawable __SYM_ICON__;
 
     public Preference(Context context, AttributeSet attrs) {}
 

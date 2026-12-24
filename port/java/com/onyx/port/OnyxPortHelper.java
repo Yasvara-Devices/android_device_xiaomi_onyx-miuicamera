@@ -332,33 +332,7 @@ public final class OnyxPortHelper {
     }
 
     public static void addZoomPreference(b frag, PreferenceCategory cat) {
-        if (frag == null || cat == null) return;
-        try {
-            PreferenceGroup grp = cat;
-            Preference existing = grp.__SYM_FIND_PREF__("pref_zoom_mod");
-            if (existing != null) {
-                existing.__SYM_SET_SUMMARY__(zoomModSummary());
-                existing.__SYM_ONCLICK__ = pref -> {
-                    openSettingsSubpage(frag, ZoomModSettingsFragment.class);
-                    return true;
-                };
-                return;
-            }
-            Context ctx = frag.getContext();
-            if (ctx == null) ctx = Global.getApplication();
-            TextPreference pref = new TextPreference(ctx, null);
-            pref.__SYM_SET_KEY__("pref_zoom_mod");
-            pref.__SYM_SET_TITLE__("Smooth Zoom (Mod)");
-            pref.__SYM_SET_SUMMARY__(zoomModSummary());
-            pref.__SYM_PERSISTENT__ = false;
-            pref.__SYM_ONCLICK__ = p -> {
-                openSettingsSubpage(frag, ZoomModSettingsFragment.class);
-                return true;
-            };
-            grp.__SYM_ADD_PREF__(pref);
-        } catch (Throwable t) {
-            Log.e(TAG, "addZoomPreference failed", t);
-        }
+        // Unified into ProModSettingsFragment ("Pro Mod & Customization").
     }
 
     public static void refreshZoomModSummary(PreferenceGroup grp) {
@@ -586,8 +560,9 @@ public final class OnyxPortHelper {
             if (ctx == null) ctx = Global.getApplication();
             TextPreference pref = new TextPreference(ctx, null);
             pref.__SYM_SET_KEY__("pref_pro_mod");
-            pref.__SYM_SET_TITLE__("Camera Quality & Pro Mod");
+            pref.__SYM_SET_TITLE__("Pro Mod & Customization");
             pref.__SYM_SET_SUMMARY__(proModSummary());
+            pref.__SYM_ICON__ = M3SettingIcon.forKey(ctx, "pref_pro_mod");
             pref.__SYM_PERSISTENT__ = false;
             pref.__SYM_ONCLICK__ = p -> {
                 openSettingsSubpage(frag, ProModSettingsFragment.class);
@@ -609,11 +584,7 @@ public final class OnyxPortHelper {
 
     public static boolean handleZoomModClick(b frag, String key) {
         if (frag == null || key == null) return false;
-        if ("pref_zoom_mod".equals(key)) {
-            openSettingsSubpage(frag, ZoomModSettingsFragment.class);
-            return true;
-        }
-        if ("pref_pro_mod".equals(key)) {
+        if ("pref_zoom_mod".equals(key) || "pref_pro_mod".equals(key)) {
             openSettingsSubpage(frag, ProModSettingsFragment.class);
             return true;
         }
@@ -1453,6 +1424,115 @@ public final class OnyxPortHelper {
         } catch (Throwable t) {
             Log.w(TAG, "misysCopy failed: " + srcDir + "/" + srcName + " -> " + dstDir + "/" + dstName, t);
             return false;
+        }
+    }
+
+    public static final String[] APP_ICON_LABELS = {
+            "Material 3 Expressive",
+            "Google Camera (GCam)",
+            "Leica Obsidian",
+            "Leica Red",
+            "Xiaomi HyperOS"
+    };
+
+    public static final String[] APP_ICON_SUBTITLES = {
+            "Default \u2022 Dynamic squircle & Leica accents",
+            "Minimalist Pixel-style optical lens",
+            "Stealth matte black & silver ring",
+            "Signature Leica crimson badge",
+            "Original stock Xiaomi HyperOS icon"
+    };
+
+    public static final String[] APP_ICON_MIPMAPS = {
+            "onyx_ic_m3e",
+            "onyx_ic_gcam",
+            "onyx_ic_leica",
+            "onyx_ic_leica_red",
+            "onyx_ic_stock"
+    };
+
+    private static final String[] APP_ICON_ALIASES = {
+            "com.android.camera.LauncherM3E",
+            "com.android.camera.LauncherGCam",
+            "com.android.camera.LauncherLeica",
+            "com.android.camera.LauncherLeicaRed",
+            "com.android.camera.LauncherStock"
+    };
+
+    public static int getAppIconIndex() {
+        SharedPreferences p = getPrefs();
+        int idx = (p != null) ? p.getInt("pro_app_icon", 0) : 0;
+        if (idx < 0 || idx >= APP_ICON_ALIASES.length) idx = 0;
+        return idx;
+    }
+
+    public static String appIconLabel(int idx) {
+        if (idx < 0 || idx >= APP_ICON_LABELS.length) idx = 0;
+        return APP_ICON_LABELS[idx];
+    }
+
+    public static void applyAppIcon(Context ctx, int idx) {
+        if (ctx == null) return;
+        if (idx < 0 || idx >= APP_ICON_ALIASES.length) idx = 0;
+        SharedPreferences p = getPrefs();
+        if (p != null) {
+            p.edit().putInt("pro_app_icon", idx).apply();
+        }
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            String pkg = ctx.getPackageName();
+            // Enable the target alias first so launcher always sees an active LAUNCHER activity
+            pm.setComponentEnabledSetting(
+                    new android.content.ComponentName(pkg, APP_ICON_ALIASES[idx]),
+                    android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    android.content.pm.PackageManager.DONT_KILL_APP);
+            for (int i = 0; i < APP_ICON_ALIASES.length; i++) {
+                if (i == idx) continue;
+                pm.setComponentEnabledSetting(
+                        new android.content.ComponentName(pkg, APP_ICON_ALIASES[i]),
+                        android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        android.content.pm.PackageManager.DONT_KILL_APP);
+            }
+            android.widget.Toast.makeText(
+                    ctx, "App icon: " + APP_ICON_LABELS[idx], android.widget.Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Log.w(TAG, "applyAppIcon failed: idx=" + idx, t);
+        }
+    }
+
+    /**
+     * Dynamically unlock high refresh rate (e.g. 120Hz) for MiuiCamera windows.
+     * Android's RefreshRatePolicy caps camera packages in mNonHighRefreshRatePackages
+     * to 60Hz unless WindowManager.LayoutParams.preferredMaxDisplayRefreshRate > 0.
+     */
+    public static void unlockHighRefreshRate(android.app.Activity activity) {
+        if (activity == null) return;
+        try {
+            android.view.Window win = activity.getWindow();
+            if (win == null) return;
+            android.view.Display display = activity.getDisplay();
+            if (display == null) return;
+            android.view.Display.Mode[] modes = display.getSupportedModes();
+            if (modes == null) return;
+            float maxFps = 0f;
+            for (android.view.Display.Mode m : modes) {
+                if (m != null && m.getRefreshRate() > maxFps) {
+                    maxFps = m.getRefreshRate();
+                }
+            }
+            if (maxFps > 60f) {
+                android.view.WindowManager.LayoutParams lp = win.getAttributes();
+                if (lp != null
+                        && (lp.preferredMaxDisplayRefreshRate != maxFps
+                                || lp.preferredRefreshRate != maxFps)) {
+                    lp.preferredRefreshRate = maxFps;
+                    lp.preferredMinDisplayRefreshRate = maxFps;
+                    lp.preferredMaxDisplayRefreshRate = maxFps;
+                    win.setAttributes(lp);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "unlockHighRefreshRate failed", t);
         }
     }
 }

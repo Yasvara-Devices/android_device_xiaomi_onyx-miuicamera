@@ -910,6 +910,8 @@ def _discover_port_helper_symbols(ws: SmaliWorkspace) -> dict:
     if not (m_clk and "pref_set_key" in syms and "pref_set_summary" in syms and "pref_set_title" in syms):
         raise RuntimeError(f"Could not resolve Preference symbols: {syms}")
     syms["pref_onclick_field"] = m_clk.group(1)
+    m_ico = re.search(r"^\.field[^\n]* (\w+):Landroid/graphics/drawable/Drawable;\s*$", pref_txt, re.M)
+    syms["pref_icon_field"] = m_ico.group(1) if m_ico else "l"
 
     # Extract defaultValueField, persistentField, and PreferenceGroup.addPreference from settings/b.addCheckBoxPreference
     m_acb = re.search(
@@ -2739,9 +2741,9 @@ def rebalance_dex_overflow(ws: SmaliWorkspace, limit: int = 62000) -> list[str]:
     for sdir in sorted(touched_dirs):
         m_cnt, f_cnt, t_cnt = _count_dex_refs(sdir)
         # Only rebalance when method_ids or type_ids genuinely approach 65535
-        # (primary smali/ stays intact unless methods > 67000; R$* field tables in secondary dexes are stock-sized)
+        # (primary smali/ stays intact unless methods > 64000; R$* field tables in secondary dexes are stock-sized)
         is_primary = sdir.name == "smali"
-        need_rebal = (m_cnt > 67000) if is_primary else (m_cnt > limit or t_cnt > limit)
+        need_rebal = (m_cnt > 64000) if is_primary else (m_cnt > limit or t_cnt > limit)
         if not need_rebal:
             notes.append(f"{sdir.name}: OK (methods={m_cnt}, fields={f_cnt}, types={t_cnt})")
             continue
@@ -3303,6 +3305,262 @@ def patch_compat_fix_fastshot_camera_id(ws: SmaliWorkspace):
     return True, "roleId=65 getAuxCameraId not present (skipped)"
 
 
+def patch_compat_unlock_leica_custom_filters(ws: SmaliWorkspace):
+    """
+    Unlock the 7 Mi18/Leitzphone LC_CUSTOM_BACK Leica filters (Leica Chrome,
+    Classic, Contemporary, Eternal, Brass, Teal, I Model A) without adding 0x19
+    to Common.N0()[I (theme_cv_type), which triggers a FragmentMainTopBar NPE
+    in X9.B.accept (Lb5/j;->b on null) on non-Leitzphone layouts.
+
+    Dynamically locates the LC_CUSTOM_BACK enum field (e.g. Lsi/a;->s0) and
+    patches the IntPredicate lambdas guarding it in the filter catalog builder
+    (e.g. Lxi/U, Lxi/B in Lxi/g0) to return true.
+    """
+    enum_hits = ws.find_files_containing('"LC_CUSTOM_BACK"')
+    if not enum_hits:
+        return True, "LC_CUSTOM_BACK enum not present (skipped)"
+
+    enum_field = None
+    for p in enum_hits:
+        txt = ws.read(p)
+        mc = re.search(r'\.class\s+[^\n]*(L[^;\s]+;)', txt)
+        if not mc:
+            continue
+        cls_desc = mc.group(1)
+        mf = re.search(
+            r'const-string\s+\w+,\s+"LC_CUSTOM_BACK"[\s\S]{0,400}?sput-object\s+\w+,\s+('
+            + re.escape(cls_desc)
+            + r'->\w+:'
+            + re.escape(cls_desc)
+            + r')',
+            txt,
+        )
+        if mf:
+            enum_field = mf.group(1)
+            break
+
+    if not enum_field:
+        return False, "Failed to resolve LC_CUSTOM_BACK enum field"
+
+    catalog_hits = ws.find_files_containing(enum_field, "IntStream;->anyMatch(Ljava/util/function/IntPredicate;)Z")
+    if not catalog_hits:
+        return True, f"No IntStream predicate guards found for {enum_field} (skipped)"
+
+    pred_classes = []
+    pat = re.compile(
+        r'new-instance\s+\w+,\s+(L[^;]+;)[\s\S]{0,300}?'
+        r'IntStream;->anyMatch\(Ljava/util/function/IntPredicate;\)Z[\s\S]{0,200}?'
+        + re.escape(enum_field)
+    )
+    for cp in catalog_hits:
+        ctxt = ws.read(cp)
+        for m in pat.finditer(ctxt):
+            if m.group(1) not in pred_classes:
+                pred_classes.append(m.group(1))
+
+    if not pred_classes:
+        return False, f"No IntPredicate classes matched before {enum_field}"
+
+    patched = []
+    for pcls in pred_classes:
+        rel_smali = pcls[1:-1] + ".smali"
+        target_p = None
+        for smali_dir in sorted(ws.root.glob("smali*")):
+            cand = smali_dir / rel_smali
+            if cand.exists():
+                target_p = cand
+                break
+        if not target_p:
+            continue
+        ptxt = ws.read(target_p)
+        if "# onyx-unlock-leica-custom-filters" in ptxt:
+            patched.append(f"{pcls}(already)")
+            continue
+        new_method = (
+            ".method public final test(I)Z\n"
+            "    .locals 0\n\n"
+            "    # onyx-unlock-leica-custom-filters\n"
+            "    const/4 p0, 0x1\n\n"
+            "    return p0\n"
+            ".end method"
+        )
+        new_ptxt, n = re.subn(
+            r'\.method public final test\(I\)Z[\s\S]*?\.end method',
+            new_method,
+            ptxt,
+            count=1,
+        )
+        if n == 1:
+            ws.write(target_p, new_ptxt)
+            patched.append(pcls)
+
+    if not patched:
+        return False, f"Failed to patch IntPredicate classes {pred_classes}"
+
+    # 2. Also delegate FilterHelper.d() -> LeicaLooksBuilder.c() (category 0xa)
+    #    and FilterHelper.l() -> LeicaLooksBuilder.d() (category 0x7) so that
+    #    EffectController's initial R[10] / R[7] lists include all 7 new Leica
+    #    Looks (Chrome, Classic, Contemporary, Eternal, Brass, Teal, I Model A)
+    #    even when LP6/a protocol isn't registered yet during EffectController.<init>().
+    delegated = []
+    for cp in catalog_hits:
+        ctxt = ws.read(cp)
+        mc = re.search(r'\.class\s+[^\n]*(L[^;\s]+;)', ctxt)
+        if not mc:
+            continue
+        helper_cls = mc.group(1)
+        # Find the e([I) and m([I) method names in helper_cls that return enum_field
+        m_e = re.search(
+            r'\.method public static (\w+)\(\[I\)\[L[^;]+;[\s\S]{0,600}?' + re.escape(enum_field),
+            ctxt,
+        )
+        m_all = re.findall(
+            r'\.method public static (\w+)\(\[I\)\[L[^;]+;[\s\S]{0,600}?' + re.escape(enum_field),
+            ctxt,
+        )
+        if len(m_all) < 2:
+            continue
+        e_name, m_name = m_all[0], m_all[1]
+        e_call = f"{helper_cls}->{e_name}([I)["
+        m_call = f"{helper_cls}->{m_name}([I)["
+
+        # Find LeicaLooks builder class (e.g. LB9/j;) containing both e_call and m_call
+        looks_cls = None
+        looks_c_method = None
+        looks_d_method = None
+        for lp in ws.find_files_containing(e_call, m_call):
+            if lp == cp:
+                continue
+            ltxt = ws.read(lp)
+            mlc = re.search(r'\.class\s+[^\n]*(L[^;\s]+;)', ltxt)
+            if not mlc:
+                continue
+            mc_meth = re.search(
+                r'\.method public static (\w+)\(\)Ljava/util/ArrayList;(?:(?!\.end method)[\s\S])*?' + re.escape(e_call),
+                ltxt,
+            )
+            md_meth = re.search(
+                r'\.method public static (\w+)\(\)Ljava/util/ArrayList;(?:(?!\.end method)[\s\S])*?' + re.escape(m_call),
+                ltxt,
+            )
+            if mc_meth and md_meth:
+                looks_cls = mlc.group(1)
+                looks_c_method = mc_meth.group(1)
+                looks_d_method = md_meth.group(1)
+                break
+
+        if not (looks_cls and looks_c_method and looks_d_method):
+            continue
+
+        # Find d() and l() in helper_cls (methods calling e_call / m_call returning ArrayList)
+        for src_call, target_call in [
+            (e_call, f"{looks_cls}->{looks_c_method}()Ljava/util/ArrayList;"),
+            (m_call, f"{looks_cls}->{looks_d_method}()Ljava/util/ArrayList;"),
+        ]:
+            if f"# onyx-delegate-leica-looks: {target_call}" in ctxt:
+                delegated.append(f"{target_call}(already)")
+                continue
+            m_src = re.search(
+                r'(\.method public static (\w+)\(\)Ljava/util/ArrayList;)(?:(?!\.end method)[\s\S])*?'
+                + re.escape(src_call)
+                + r'(?:(?!\.end method)[\s\S])*?\.end method',
+                ctxt,
+            )
+            if m_src:
+                src_name = m_src.group(2)
+                repl = (
+                    f".method public static {src_name}()Ljava/util/ArrayList;\n"
+                    f"    .locals 1\n\n"
+                    f"    # onyx-delegate-leica-looks: {target_call}\n"
+                    f"    invoke-static {{}}, {target_call}\n\n"
+                    f"    move-result-object v0\n\n"
+                    f"    return-object v0\n"
+                    f".end method"
+                )
+                ctxt = ctxt[: m_src.start()] + repl + ctxt[m_src.end() :]
+                delegated.append(f"{helper_cls}->{src_name}()={target_call}")
+        # Also append the 8 Film & Cinematic Photo filters (CC Positive Film, NC Negative Film,
+        # Flowers Dream, Black Gold, Crimson RH, Teal Cloud TC, Vivid, Monsoon) to LeicaLooksBuilder.c()
+        # right before `return-object v0` so all 21 Photo filters appear together in the Filter strip.
+        for lp in ws.find_files_containing(e_call, m_call):
+            if lp == cp:
+                continue
+            ltxt = ws.read(lp)
+            if "# onyx-append-extra-photo-filters" in ltxt:
+                delegated.append("extraFilters(already)")
+                break
+            meth_hdr = f".method public static {looks_c_method}()Ljava/util/ArrayList;"
+            h_idx = ltxt.find(meth_hdr)
+            ret_pos = -1
+            if h_idx >= 0:
+                end_idx = ltxt.find(".end method", h_idx)
+                ret_tok = "    return-object v0\n.end method"
+                if end_idx >= 0:
+                    r_idx = ltxt.find(ret_tok, h_idx, end_idx + len(".end method"))
+                    if r_idx >= 0:
+                        ret_pos = r_idx
+            b_meth = None
+            n_meth = None
+            enum_type = None
+            for chunk in ctxt.split(".method public static ")[1:]:
+                end_i = chunk.find(".end method")
+                if end_i < 0:
+                    continue
+                mbody = chunk[:end_i]
+                mh = re.match(r'(\w+)\(\[(L[^;]+;)Ljava/util/ArrayList;\)V', mbody)
+                if not mh:
+                    continue
+                mname, etype = mh.group(1), mh.group(2)
+                if "color_effect_entry_cc" in mbody and "color_effect_entry_nc" in mbody:
+                    b_meth = mname
+                    enum_type = etype
+                elif "color_effect_entry_blackgold" in mbody and "cinematic_lut_color_effect_rh" in mbody:
+                    n_meth = mname
+                    enum_type = etype
+            if ret_pos >= 0 and b_meth and n_meth and enum_type:
+                append_block = (
+                    f"    # onyx-append-extra-photo-filters\n"
+                    f"    invoke-static {{}}, {enum_type}->values()[{enum_type}\n\n"
+                    f"    move-result-object v1\n\n"
+                    f"    invoke-static {{v1, v0}}, {helper_cls}->{b_meth}([{enum_type}Ljava/util/ArrayList;)V\n\n"
+                    f"    invoke-static {{v1, v0}}, {helper_cls}->{n_meth}([{enum_type}Ljava/util/ArrayList;)V\n\n"
+                )
+                ltxt = ltxt[:ret_pos] + append_block + ltxt[ret_pos:]
+                ws.write(lp, ltxt)
+                delegated.append(f"extraFilters({b_meth}+{n_meth})")
+            break
+
+        ws.write(cp, ctxt)
+
+    # 3. Bypass cloud_filter_custom.json override in ComponentRunningFilter.h(I, Map)V
+    #    so Photo/Portrait/Video use our full local EffectController list (which now
+    #    includes all 7 new Mi18 Leica Looks from LB9/j) instead of the stale 1..7
+    #    cloud_filter_custom.json list that stops at LEICA BLU.
+    crf_note = ""
+    for crf_p in ws.find_files_containing('"ComponentRunningFilter"', '"mapToItems FilterCateGory: "'):
+        crf_txt = ws.read(crf_p)
+        if "# onyx-bypass-cloud-filter-for-leica-looks" in crf_txt:
+            crf_note = f" + bypassCloud({crf_p.relative_to(ws.root)},already)"
+            break
+        m_h = re.search(
+            r'(\.method public final \w+\(ILjava/util/Map;\)V(?:(?!\.end method)[\s\S])*?'
+            r'check-cast p2, Ljava/util/List;\n\n\s+)(if-nez p2, :cond_\w+)',
+            crf_txt,
+        )
+        if m_h:
+            crf_txt = (
+                crf_txt[: m_h.start(2)]
+                + "# onyx-bypass-cloud-filter-for-leica-looks (use local EffectController list)\n    nop"
+                + crf_txt[m_h.end(2) :]
+            )
+            ws.write(crf_p, crf_txt)
+            crf_note = f" + bypassCloud({crf_p.relative_to(ws.root)})"
+            break
+
+    extra = f" + delegated [{', '.join(delegated)}]" if delegated else ""
+    return True, f"Unlocked {enum_field} via {', '.join(patched)}{extra}{crf_note}"
+
+
 def patch_compat_fix_leica_essential_lut(ws: SmaliWorkspace):
     """
     Leica Essential (LegendaryModule, mode 0x100) only sends session parameter
@@ -3507,6 +3765,242 @@ def patch_compat_fix_leica_essential_lut(ws: SmaliWorkspace):
     return False, "Camera2Module.updateFilter()V not found"
 
 
+def patch_compat_fix_leica_style_cvtype(ws: SmaliWorkspace):
+    """
+    Make Leica Photographic Styles (LEICA STD / LEICA VIBR / LEICA AUTH) genuinely
+    visible in BOTH live viewfinder preview and captured JPEGs on Onyx:
+      1. Fix duplicate 'LEICA AUTH' badge on Style '2' (Leica Natural/Standard) in
+         the LCC theme icon provider (returns ic_cvtype_item_natural for '2').
+      2. Bridge Style ('0'=Vibrant, '1'=Authentic, '2'=Natural/Std) inside
+         Camera2Module.updateFilter()V into MiuiCamera's GPU 3D LUT pipeline
+         whenever the user's manual Filter is None (FILTER_ID_NONE):
+           - '0' (LEICA VIBR) -> L_BRIGHT  @ 60% (vivid bright Leica Vibrant)
+           - '1' (LEICA AUTH) -> L_DARK    @ 35% (live preview Authentic mood +
+                                 complements Mi18 MiLeicaFilterPlugin on snapshot)
+           - '2' (LEICA STD)  -> L_NATURAL @ 45% (balanced Leica Natural tone)
+      3. Trigger Camera2Module.updateFilter()V immediately after updateCvType()
+         so tapping any Style card updates the live viewfinder in real time.
+    """
+    notes = []
+
+    # 1. Fix LCC theme icon provider for cvType "2" (LEICA STD / Natural)
+    icon_hits = ws.find_files_containing(
+        "ic_top_config_cvtype_vibr_lc_sp",
+        "ic_top_config_cvtype_auth_lc_sp",
+    )
+    icon_patched = 0
+    for p in icon_hits:
+        txt = ws.read(p)
+        if "# onyx-cvtype-natural-icon" in txt:
+            icon_patched += 1
+            continue
+        pat = re.compile(
+            r'(const-string p0, "0"\s+'
+            r'invoke-static \{p1, p0\}, (L[^;]+;->\w+\(Ljava/lang/Object;Ljava/lang/Object;\)Z)\s+'
+            r'move-result p0\s+'
+            r'if-eqz p0, :cond_0\s+'
+            r'sget p0, (L[^;]+;)->ic_top_config_cvtype_vibr_lc_sp:I\s+'
+            r'return p0\s+'
+            r':cond_0\s+)'
+            r'(sget p0, L[^;]+;->ic_top_config_cvtype_auth_lc_sp:I\s+return p0)'
+        )
+
+        def _repl_icon(m):
+            eq_call = m.group(2)
+            r_cls = m.group(3)
+            return (
+                m.group(1)
+                + "# onyx-cvtype-natural-icon\n"
+                + '    const-string p0, "2"\n\n'
+                + f"    invoke-static {{p1, p0}}, {eq_call}\n\n"
+                + "    move-result p0\n\n"
+                + "    if-eqz p0, :onyx_cv_auth\n\n"
+                + f"    sget p0, {r_cls}->ic_cvtype_item_natural:I\n\n"
+                + "    return p0\n\n"
+                + "    :onyx_cv_auth\n    "
+                + m.group(4)
+            )
+
+        new_txt, cnt = pat.subn(_repl_icon, txt)
+        if cnt > 0:
+            ws.write(p, new_txt)
+            icon_patched += cnt
+    if icon_patched:
+        notes.append(f"natural_icon={icon_patched}")
+
+    # 1b. Mi18 6.8 ships ic_cvtype_item_natural.xml as a 174-byte transparent dummy shape,
+    # making the top-right Leica button invisible when Style "2" (LEICA STD) is active.
+    # Replace it with a crisp 40x40 vector matching ic_top_config_cvtype_auth_lc_sp ("LEICA" / "STD").
+    leica_std_svg = """<?xml version="1.0" encoding="utf-8"?>
+<vector android:height="40.0dip" android:width="40.0dip" android:viewportWidth="40.0" android:viewportHeight="40.0"
+  xmlns:android="http://schemas.android.com/apk/res/android">
+    <path android:fillColor="#ff000000" android:pathData="M8.635,21.213h23.304v8.729h-23.304z" android:fillAlpha="0.24" />
+    <path android:fillColor="#ffffffff" android:pathData="M19.661,11.878C19.931,11.934 20.136,12.174 20.136,12.46V17.542C20.136,17.868 19.868,18.136 19.542,18.136C19.215,18.136 18.948,17.869 18.948,17.542V12.46C18.948,12.133 19.215,11.866 19.542,11.866L19.661,11.878Z" />
+    <path android:fillColor="#ffffffff" android:pathData="M27.769,11.9C28.062,11.9 28.336,12.073 28.427,12.387L29.806,16.958L29.929,17.37C29.954,17.447 29.951,17.531 29.951,17.542C29.951,17.864 29.696,18.136 29.357,18.136C29.083,18.136 28.86,17.949 28.79,17.703L28.671,17.297L28.562,16.938H26.73L26.494,17.707L26.493,17.706C26.424,17.966 26.184,18.136 25.928,18.136C25.642,18.136 25.401,17.931 25.346,17.661L25.334,17.542L25.344,17.441C25.349,17.416 25.355,17.395 25.36,17.378L26.872,12.387C26.963,12.073 27.237,11.901 27.53,11.9H27.769ZM27.088,15.751H28.205L27.648,13.907L27.088,15.751Z" android:fillType="evenOdd" />
+    <path android:fillColor="#ffffffff" android:pathData="M10.987,11.878C11.257,11.934 11.462,12.174 11.462,12.46V16.913H13.275C13.602,16.913 13.869,17.18 13.869,17.507C13.869,17.833 13.602,18.101 13.275,18.101H10.889C10.548,18.101 10.273,17.826 10.273,17.485V12.46C10.273,12.133 10.541,11.866 10.867,11.866L10.987,11.878Z" />
+    <path android:fillColor="#ffffffff" android:pathData="M17.718,11.9C18.044,11.901 18.312,12.168 18.312,12.495C18.311,12.822 18.044,13.089 17.718,13.089H15.658V14.407H17.382C17.708,14.407 17.976,14.674 17.976,15.001C17.976,15.328 17.708,15.595 17.382,15.595H15.658V16.913H17.718C18.044,16.913 18.312,17.18 18.312,17.507C18.312,17.833 18.044,18.101 17.718,18.101H15.086C14.745,18.101 14.471,17.826 14.471,17.485V12.516C14.471,12.175 14.745,11.9 15.086,11.9H17.718Z" />
+    <path android:fillColor="#ffffffff" android:pathData="M23.679,11.9C24.355,11.9 24.882,12.427 24.882,13.104V13.384C24.882,13.71 24.615,13.977 24.288,13.977C23.961,13.977 23.694,13.71 23.694,13.384V13.104C23.694,13.098 23.693,13.093 23.692,13.09C23.689,13.089 23.684,13.089 23.679,13.089H22.097C22.091,13.089 22.086,13.089 22.083,13.09C22.083,13.093 22.082,13.098 22.082,13.104V16.897C22.082,16.903 22.083,16.908 22.083,16.911C22.086,16.912 22.091,16.913 22.097,16.913H23.679C23.684,16.913 23.689,16.912 23.692,16.911C23.693,16.908 23.694,16.903 23.694,16.897V16.618C23.694,16.292 23.961,16.024 24.288,16.023C24.615,16.023 24.882,16.292 24.882,16.618V16.897C24.882,17.574 24.355,18.101 23.679,18.101H22.097C21.42,18.1 20.895,17.574 20.895,16.897V13.104C20.895,12.427 21.42,11.901 22.097,11.9H23.679Z" />
+    <path android:fillColor="#ffffffff" android:pathData="M30.5,8.5C32.433,8.5 34,10.067 34,12V28C34,29.933 32.433,31.5 30.5,31.5H9.5C7.567,31.5 6,29.933 6,28V12C6,10.067 7.567,8.5 9.5,8.5H30.5ZM9.5,10C8.395,10 7.5,10.895 7.5,12V20H32.5V12C32.5,10.895 31.605,10 30.5,10H9.5ZM13.5,22.58C12.35,22.58 11.6,23.22 11.6,24.22C11.6,25.25 12.28,25.78 13.55,26.05L14.25,26.2C14.88,26.34 15.12,26.55 15.12,26.95C15.12,27.42 14.68,27.72 13.95,27.72C13.18,27.72 12.75,27.4 12.62,26.85C12.56,26.55 12.28,26.35 11.96,26.38C11.62,26.42 11.38,26.72 11.42,27.06C11.58,28.22 12.52,28.94 13.96,28.94C15.42,28.94 16.42,28.14 16.42,26.9C16.42,25.86 15.76,25.28 14.48,25.0L13.78,24.85C13.12,24.7 12.88,24.5 12.88,24.16C12.88,23.76 13.24,23.52 13.84,23.52C14.48,23.52 14.86,23.78 14.98,24.22C15.05,24.52 15.34,24.7 15.66,24.64C15.98,24.58 16.18,24.28 16.12,23.95C15.92,23.06 15.02,22.58 13.5,22.58ZM18.4,22.59C18.04,22.59 17.75,22.88 17.75,23.24C17.75,23.6 18.04,23.9 18.4,23.9H19.4V28.29C19.4,28.65 19.7,28.94 20.06,28.94C20.42,28.94 20.72,28.65 20.72,28.29V23.9H21.72C22.08,23.9 22.37,23.6 22.37,23.24C22.37,22.88 22.08,22.59 21.72,22.59H18.4ZM24.25,22.59C23.89,22.59 23.6,22.88 23.6,23.24V28.26C23.6,28.62 23.89,28.91 24.25,28.91H25.95C27.62,28.91 28.75,27.66 28.75,25.75C28.75,23.84 27.62,22.59 25.95,22.59H24.25ZM24.92,23.86H25.92C26.86,23.86 27.43,24.58 27.43,25.75C27.43,26.92 26.86,27.64 25.92,27.64H24.92V23.86Z" android:fillType="evenOdd" />
+</vector>
+"""
+    drawable_dir = ws.root / "res" / "drawable"
+    if drawable_dir.is_dir():
+        for dname in ("ic_cvtype_item_natural.xml", "ic_cvtype_item_natural_top_menu.xml"):
+            (drawable_dir / dname).write_text(leica_std_svg, encoding="utf-8")
+        notes.append("leica_std_svg=OK")
+
+    # 2. Resolve ComponentRunningCvType class (e.g. Lr2/m;)
+    cv_cls = None
+    for p in ws.find_files_containing("cv_type_popup_classic", ".super Lcom/android/camera/data/data/c;"):
+        t = ws.read(p)
+        mc = re.search(r"\.class\s+[^\n]*(L[^;\s]+;)", t)
+        if mc:
+            cv_cls = mc.group(1)
+            break
+    if not cv_cls:
+        return False, "ComponentRunningCvType not found"
+
+    # 3. Resolve L_BRIGHT, L_NATURAL, L_DARK ordinals from FilterType enum
+    ft_hits = ws.find_files_containing('"L_BRIGHT"', '"L_NATURAL"', '"L_DARK"')
+    if not ft_hits:
+        return False, "FilterType enum (L_BRIGHT/L_NATURAL/L_DARK) not found"
+    ft_text = ws.read(ft_hits[0])
+
+    def _find_ord(name):
+        m = re.search(
+            rf'const-string\s+v\d+,\s+"{re.escape(name)}"\s+const(?:/16|/4)?\s+v\d+,\s+(0x[0-9a-fA-F]+|\d+)',
+            ft_text,
+        )
+        return int(m.group(1), 0) if m else None
+
+    o_vibr = _find_ord("L_BRIGHT")
+    o_nat = _find_ord("L_NATURAL")
+    o_auth = _find_ord("L_DARK")
+    if o_vibr is None or o_nat is None or o_auth is None:
+        return False, f"Failed to resolve LUT ordinals: vibr={o_vibr} nat={o_nat} auth={o_auth}"
+
+    fid_vibr = 0x10000 | o_vibr
+    fid_nat = 0x10000 | o_nat
+    fid_auth = 0x10000 | o_auth
+
+    # 4. Patch Camera2Module.updateFilter()V and updateCvType() callsite
+    c2m_hits = ws.find_files_containing('"setEffectFilter: "', "Camera2Module;->updateFilter(II)V")
+    for p in c2m_hits:
+        text = ws.read(p)
+        changed = False
+
+        # 4a. Find FILTER_ID_NONE static field from updateFilter(II)V (e.g. Li3/b;->N:I)
+        m_none = re.search(
+            r"\.method public updateFilter\(II\)V(?:(?!\.end method)[\s\S])*?sget\s+v\d+,\s+(L[^;]+;->\w+:I)\s+const/4\s+v\d+,\s+0x1\s+if-eq",
+            text,
+        )
+        if not m_none:
+            return False, "Failed to resolve FILTER_ID_NONE field in updateFilter(II)V"
+        none_field = m_none.group(1)
+
+        # 4b. Inject Style LUT bridge into updateFilter()V
+        m_meth = re.search(
+            r"(\.method public updateFilter\(\)V\n(?:(?!\.end method)[\s\S])*?\.end method)",
+            text,
+        )
+        if m_meth and "# onyx-leica-style-cvtype-lut" not in m_meth.group(1):
+            body = m_meth.group(1)
+            m_mod = re.search(r"iget\s+v\d+,\s+p0,\s+(L[^;]+;->mModuleIndex:I)", body)
+            m_repo = re.search(
+                r"(invoke-static \{\}, L[^;]+;->\w+\(\)L[^;]+;)\s+"
+                r"move-result-object v\d+\s+"
+                r"const-class v\d+, L[^;]+;\s+"
+                r"invoke-virtual \{v\d+, v\d+\}, (L[^;]+;->\w+\(Ljava/lang/Class;\)Ljava/lang/Object;)",
+                body,
+            )
+            m_call = re.search(
+                r"(invoke-virtual \{p0, (v\d+), (v\d+)\}, Lcom/android/camera/module/Camera2Module;->updateFilter\(II\)V)",
+                body,
+            )
+            if not (m_mod and m_repo and m_call):
+                return False, "Failed to match updateFilter()V anchors for cvType bridge"
+
+            mod_field = m_mod.group(1)
+            repo_call = m_repo.group(1)
+            get_call = m_repo.group(2)
+            v_fid, v_deg = m_call.group(2), m_call.group(3)
+            scratch = [f"v{i}" for i in range(10) if f"v{i}" not in (v_fid, v_deg)][:4]
+            s0, s1, s2, s3 = scratch
+
+            inject = (
+                f"    # onyx-leica-style-cvtype-lut\n"
+                f"    sget {s0}, {none_field}\n\n"
+                f"    if-ne {v_fid}, {s0}, :onyx_cv_done\n\n"
+                f"    iget {s1}, p0, {mod_field}\n\n"
+                f"    const/16 {s0}, 0xa3\n\n"
+                f"    if-eq {s1}, {s0}, :onyx_cv_ok\n\n"
+                f"    const/16 {s0}, 0xab\n\n"
+                f"    if-eq {s1}, {s0}, :onyx_cv_ok\n\n"
+                f"    const/16 {s0}, 0xa7\n\n"
+                f"    if-eq {s1}, {s0}, :onyx_cv_ok\n\n"
+                f"    const/16 {s0}, 0xad\n\n"
+                f"    if-eq {s1}, {s0}, :onyx_cv_ok\n\n"
+                f"    const/16 {s0}, 0xe4\n\n"
+                f"    if-ne {s1}, {s0}, :onyx_cv_done\n\n"
+                f"    :onyx_cv_ok\n"
+                f"    {repo_call}\n\n"
+                f"    move-result-object {s0}\n\n"
+                f"    const-class {s2}, {cv_cls}\n\n"
+                f"    invoke-virtual {{{s0}, {s2}}}, {get_call}\n\n"
+                f"    move-result-object {s0}\n\n"
+                f"    check-cast {s0}, {cv_cls}\n\n"
+                f"    if-eqz {s0}, :onyx_cv_done\n\n"
+                f"    invoke-virtual {{{s0}}}, Lcom/android/camera/data/data/c;->isEmpty()Z\n\n"
+                f"    move-result {s3}\n\n"
+                f"    if-nez {s3}, :onyx_cv_done\n\n"
+                f"    invoke-virtual {{{s0}, {s1}}}, {cv_cls}->getComponentValue(I)Ljava/lang/String;\n\n"
+                f"    move-result-object {s0}\n\n"
+                f'    const-string {s2}, "1"\n\n'
+                f"    invoke-virtual {{{s2}, {s0}}}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n\n"
+                f"    move-result {s2}\n\n"
+                f"    if-eqz {s2}, :onyx_cv_chk_nat\n\n"
+                f"    const {v_fid}, {hex(fid_auth)}\n\n"
+                f"    const/16 {v_deg}, 0x23\n\n"
+                f"    goto :onyx_cv_done\n\n"
+                f"    :onyx_cv_chk_nat\n"
+                f'    const-string {s2}, "2"\n\n'
+                f"    invoke-virtual {{{s2}, {s0}}}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n\n"
+                f"    move-result {s2}\n\n"
+                f"    if-eqz {s2}, :onyx_cv_vibr\n\n"
+                f"    const {v_fid}, {hex(fid_nat)}\n\n"
+                f"    const/16 {v_deg}, 0x2d\n\n"
+                f"    goto :onyx_cv_done\n\n"
+                f"    :onyx_cv_vibr\n"
+                f"    const {v_fid}, {hex(fid_vibr)}\n\n"
+                f"    const/16 {v_deg}, 0x3c\n\n"
+                f"    :onyx_cv_done\n"
+                f"    {m_call.group(1)}"
+            )
+            new_body = body[: m_call.start()] + inject + body[m_call.end() :]
+            text = text[: m_meth.start(1)] + new_body + text[m_meth.end(1) :]
+            changed = True
+            notes.append(f"lut_bridge(cv={cv_cls}, vibr={hex(fid_vibr)}, nat={hex(fid_nat)}, auth={hex(fid_auth)})")
+
+        # 4c. Call updateFilter()V right after updateCvType()V in consumePreference
+        cv_call_str = "    invoke-virtual {p0}, Lcom/android/camera/module/Camera2Module;->updateCvType()V"
+        if "# onyx-cvtype-refresh-filter" not in text and cv_call_str in text:
+            text = text.replace(
+                cv_call_str,
+                cv_call_str
+                + "\n\n    # onyx-cvtype-refresh-filter\n"
+                + "    invoke-virtual {p0}, Lcom/android/camera/module/Camera2Module;->updateFilter()V",
+                1,
+            )
+            changed = True
+            notes.append("refresh_on_switch")
+
+        if changed:
+            ws.write(p, text)
+        return True, f"Leica Style CvType fix in {p.relative_to(ws.root)}: " + ", ".join(notes)
+
+    return False, "Camera2Module.updateFilter()V not found"
+
+
 def patch_compat_fix_portrait_style_npe(ws: SmaliWorkspace):
     """
     Fix NullPointerException in FragmentBeauty.initView() when opening Portrait Style
@@ -3527,74 +4021,126 @@ def patch_compat_fix_portrait_style_npe(ws: SmaliWorkspace):
 
     p = hits[0]
     text = ws.read(p)
+    notes = []
+    modified = False
     if ":onyx_shine_fallback" in text:
-        return True, f"already patched ({p.relative_to(ws.root)})"
+        notes.append(f"npeGuard({p.relative_to(ws.root)},already)")
+        new_text = text
+    else:
+        m_f0 = re.search(
+            r'(\.method public final \w+\(ILjava/util/List;Ljava/lang/String;\)V\n'
+            r'    \.locals (\d+)\n\n'
+            r'    iput-object p2, p0, (L[^;]+;)->(\w+):Ljava/util/List;\n\n'
+            r'    iput-object p3, p0, \3->(\w+):Ljava/lang/String;)',
+            text,
+        )
+        if not m_f0:
+            return False, f"f0(ILjava/util/List;Ljava/lang/String;)V not found in {p.relative_to(ws.root)}"
 
-    m_f0 = re.search(
-        r'(\.method public final \w+\(ILjava/util/List;Ljava/lang/String;\)V\n'
-        r'    \.locals (\d+)\n\n'
-        r'    iput-object p2, p0, (L[^;]+;)->(\w+):Ljava/util/List;\n\n'
-        r'    iput-object p3, p0, \3->(\w+):Ljava/lang/String;)',
-        text,
-    )
-    if not m_f0:
-        return False, f"f0(ILjava/util/List;Ljava/lang/String;)V not found in {p.relative_to(ws.root)}"
+        orig_header = m_f0.group(1)
+        orig_locals = int(m_f0.group(2))
+        new_locals = max(orig_locals, 1)
+        cls_desc = m_f0.group(3)
+        list_field = m_f0.group(4)
+        type_field = m_f0.group(5)
 
-    orig_header = m_f0.group(1)
-    orig_locals = int(m_f0.group(2))
-    new_locals = max(orig_locals, 1)
-    cls_desc = m_f0.group(3)
-    list_field = m_f0.group(4)
-    type_field = m_f0.group(5)
-
-    patched_header = (
-        orig_header.split("\n")[0] + "\n"
-        f"    .locals {new_locals}\n\n"
-        f"    if-eqz p2, :onyx_shine_fallback\n\n"
-        f"    invoke-interface {{p2}}, Ljava/util/List;->isEmpty()Z\n\n"
-        f"    move-result v0\n\n"
-        f"    if-eqz v0, :onyx_shine_ok\n\n"
-        f"    :onyx_shine_fallback\n"
-        f"    iget-object p2, p0, Lcom/android/camera/data/data/c;->mItems:Ljava/util/List;\n\n"
-        f"    if-nez p2, :onyx_shine_ok\n\n"
-        f"    invoke-static {{}}, Ljava/util/Collections;->emptyList()Ljava/util/List;\n\n"
-        f"    move-result-object p2\n\n"
-        f"    :onyx_shine_ok\n"
-        f"    if-nez p3, :onyx_shine_type_ok\n\n"
-        f"    iget-object p3, p0, {cls_desc}->{type_field}:Ljava/lang/String;\n\n"
-        f"    :onyx_shine_type_ok\n"
-        f"    iput-object p2, p0, {cls_desc}->{list_field}:Ljava/util/List;\n\n"
-        f"    iput-object p3, p0, {cls_desc}->{type_field}:Ljava/lang/String;"
-    )
-    new_text = text[: m_f0.start(1)] + patched_header + text[m_f0.end(1) :]
-
-    # Also initialize list_field to Collections.emptyList() at the end of <init>
-    m_init = re.search(
-        r'(\.method public constructor <init>\([^\n]*\n(?:(?!\.end method)[\s\S])*?)(    return-void\n\.end method)',
-        new_text,
-    )
-    init_note = "no-init"
-    if m_init:
-        init_body = m_init.group(1)
-        m_loc = re.search(r'\.locals (\d+)', init_body)
-        if m_loc and int(m_loc.group(1)) == 0:
-            init_body = init_body.replace(".locals 0", ".locals 1", 1)
-        init_inject = (
+        patched_header = (
+            orig_header.split("\n")[0] + "\n"
+            f"    .locals {new_locals}\n\n"
+            f"    if-eqz p2, :onyx_shine_fallback\n\n"
+            f"    invoke-interface {{p2}}, Ljava/util/List;->isEmpty()Z\n\n"
+            f"    move-result v0\n\n"
+            f"    if-eqz v0, :onyx_shine_ok\n\n"
+            f"    :onyx_shine_fallback\n"
+            f"    iget-object p2, p0, Lcom/android/camera/data/data/c;->mItems:Ljava/util/List;\n\n"
+            f"    if-nez p2, :onyx_shine_ok\n\n"
             f"    invoke-static {{}}, Ljava/util/Collections;->emptyList()Ljava/util/List;\n\n"
-            f"    move-result-object v0\n\n"
-            f"    iput-object v0, p0, {cls_desc}->{list_field}:Ljava/util/List;\n\n"
+            f"    move-result-object p2\n\n"
+            f"    :onyx_shine_ok\n"
+            f"    if-nez p3, :onyx_shine_type_ok\n\n"
+            f"    iget-object p3, p0, {cls_desc}->{type_field}:Ljava/lang/String;\n\n"
+            f"    :onyx_shine_type_ok\n"
+            f"    iput-object p2, p0, {cls_desc}->{list_field}:Ljava/util/List;\n\n"
+            f"    iput-object p3, p0, {cls_desc}->{type_field}:Ljava/lang/String;"
         )
-        new_text = (
-            new_text[: m_init.start(1)]
-            + init_body
-            + init_inject
-            + m_init.group(2)
-            + new_text[m_init.end(2) :]
-        )
-        init_note = "init+f0"
+        new_text = text[: m_f0.start(1)] + patched_header + text[m_f0.end(1) :]
 
-    ws.write(p, new_text)
-    return True, f"Portrait Style NPE guard ({init_note}) in {p.relative_to(ws.root)} ({cls_desc}->{list_field})"
+        # Also initialize list_field to Collections.emptyList() at the end of <init>
+        m_init = re.search(
+            r'(\.method public constructor <init>\([^\n]*\n(?:(?!\.end method)[\s\S])*?)(    return-void\n\.end method)',
+            new_text,
+        )
+        init_note = "no-init"
+        if m_init:
+            init_body = m_init.group(1)
+            m_loc = re.search(r'\.locals (\d+)', init_body)
+            if m_loc and int(m_loc.group(1)) == 0:
+                init_body = init_body.replace(".locals 0", ".locals 1", 1)
+            init_inject = (
+                f"    invoke-static {{}}, Ljava/util/Collections;->emptyList()Ljava/util/List;\n\n"
+                f"    move-result-object v0\n\n"
+                f"    iput-object v0, p0, {cls_desc}->{list_field}:Ljava/util/List;\n\n"
+            )
+            new_text = (
+                new_text[: m_init.start(1)]
+                + init_body
+                + init_inject
+                + m_init.group(2)
+                + new_text[m_init.end(2) :]
+            )
+            init_note = "init+f0"
+        modified = True
+        notes.append(f"npeGuard({init_note},{p.relative_to(ws.root)})")
+
+    # Step 2: Unlock Street/Fastshot Portrait Style tab "17" in ComponentRunningShine
+    # (bypasses CameraCharacteristics vendor tag bit 0x8 check in Ll9/h;->W()I
+    # so tapping Portrait Style opens tab "17" instead of falling back to Filters).
+    if "# onyx-unlock-portrait-style-tab17" in new_text:
+        notes.append("tab17(already)")
+    else:
+        needle_tab17 = (
+            "    invoke-virtual {v7}, Ll9/h;->W()I\n\n"
+            "    move-result v1\n\n"
+            "    and-int/lit8 v1, v1, 0x8\n\n"
+            "    if-eqz v1, :cond_43"
+        )
+        idx17 = new_text.find(needle_tab17)
+        if idx17 != -1:
+            repl17 = (
+                "    # onyx-unlock-portrait-style-tab17\n"
+                "    const/4 v1, 0x1"
+            )
+            new_text = new_text[:idx17] + repl17 + new_text[idx17 + len(needle_tab17) :]
+            modified = True
+            notes.append("tab17(unlocked)")
+
+    if modified:
+        ws.write(p, new_text)
+
+    # Step 3: Unlock Portrait Style options (Master portrait & Leica portrait) in
+    # Ll9/h;->J0(I)Z (reads vendor tag Lia/v0;->I0:Lia/C0; bitmask for r2/m.smali).
+    cap_hits = ws.find_files_containing("Lia/v0;->I0:Lia/C0;", ".method public final J0(I)Z")
+    if cap_hits:
+        cap_p = cap_hits[0]
+        cap_t = ws.read(cap_p)
+        if "# onyx-unlock-portrait-style-j0" in cap_t:
+            notes.append("J0(already)")
+        else:
+            ms = cap_t.find(".method public final J0(I)Z")
+            me = cap_t.find(".end method", ms)
+            if ms != -1 and me != -1:
+                stub_j0 = (
+                    ".method public final J0(I)Z\n"
+                    "    .locals 1\n\n"
+                    "    # onyx-unlock-portrait-style-j0\n"
+                    "    const/4 v0, 0x1\n\n"
+                    "    return v0\n"
+                    ".end method"
+                )
+                ws.write(cap_p, cap_t[:ms] + stub_j0 + cap_t[me + len(".end method") :])
+                notes.append(f"J0({cap_p.relative_to(ws.root)})")
+
+    return True, "Portrait Style: " + ", ".join(notes)
 
 
 def patch_compat_unlock_dual_video_4k60(ws: SmaliWorkspace):
@@ -3775,21 +4321,40 @@ def patch_compat_unlock_dual_video_4k60(ws: SmaliWorkspace):
 
 def patch_compat_m3e_adaptive_icon(ws: SmaliWorkspace):
     """
-    Replace MiuiCamera's legacy square mipmap icon with a native Android Adaptive Icon
-    + Material 3 Expressive (M3E) Monochrome Themed Icon in res/mipmap-anydpi-v26/fmm.xml
-    and add android:roundIcon="@mipmap/fmm" in AndroidManifest.xml.
+    Replace MiuiCamera's legacy square mipmap icon with a complete Adaptive + M3E
+    Monochrome icon system (defaulting to Material 3 Expressive) plus switchable
+    custom icon presets (M3E / Google Camera / Leica Obsidian / Leica Red / Stock)
+    via <activity-alias> entries controlled from Camera Settings -> App icon.
+    Dynamically resolves android:icon="@mipmap/<name>" so it works on both
+    Nezha 6.7 (fmm) and Mi18 6.8 (fjt).
     """
     res_dir = ws.root / "res"
     manifest = ws.root / "AndroidManifest.xml"
     if not res_dir.is_dir() or not manifest.is_file():
         return False, "res/ or AndroidManifest.xml not found"
 
+    m_text = manifest.read_text(encoding="utf-8")
+    m_icon = re.search(r'<application\b[^>]*?android:icon="@mipmap/([^"]+)"', m_text)
+    orig_icon_name = m_icon.group(1) if m_icon else "fmm"
+
     drawable_dir = res_dir / "drawable"
     mipmap_v26_dir = res_dir / "mipmap-anydpi-v26"
     drawable_dir.mkdir(parents=True, exist_ok=True)
     mipmap_v26_dir.mkdir(parents=True, exist_ok=True)
 
-    bg_xml = """<?xml version="1.0" encoding="utf-8"?>
+    # Preserve original stock mipmap rasters as onyx_ic_stock before overriding with adaptive XML
+    for mdir in res_dir.glob("mipmap-*"):
+        if mdir.name == "mipmap-anydpi-v26" or not mdir.is_dir():
+            continue
+        for ext in (".webp", ".png"):
+            src = mdir / f"{orig_icon_name}{ext}"
+            if src.is_file():
+                dst = mdir / f"onyx_ic_stock{ext}"
+                if not dst.exists():
+                    shutil.copy2(src, dst)
+
+    # 1. Material 3 Expressive (Default) — soft tonal surface + precision lens + Leica red dot
+    m3e_bg = """<?xml version="1.0" encoding="utf-8"?>
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
     android:shape="rectangle">
     <gradient
@@ -3799,91 +4364,207 @@ def patch_compat_m3e_adaptive_icon(ws: SmaliWorkspace):
         android:endColor="#D5DDE8" />
 </shape>
 """
-
-    fg_xml = """<?xml version="1.0" encoding="utf-8"?>
+    m3e_fg = """<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#1A000000"
-        android:pathData="M54,27.2 A27.4,27.4 0 1,0 54,82.0 A27.4,27.4 0 1,0 54,27.2 Z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,27.8 A26.2,26.2 0 1,0 54,80.2 A26.2,26.2 0 1,0 54,27.8 Z" />
-    <path
-        android:fillColor="#CFD7E3"
-        android:pathData="M54,29.4 A24.6,24.6 0 1,0 54,78.6 A24.6,24.6 0 1,0 54,29.4 Z" />
-    <path
-        android:fillColor="#171A21"
-        android:pathData="M54,31.2 A22.8,22.8 0 1,0 54,76.8 A22.8,22.8 0 1,0 54,31.2 Z" />
-    <path
-        android:fillColor="#262C38"
-        android:pathData="M54,35.6 A18.4,18.4 0 1,0 54,72.4 A18.4,18.4 0 1,0 54,35.6 Z" />
-    <path
-        android:fillColor="#0B0D12"
-        android:pathData="M54,38.8 A15.2,15.2 0 1,0 54,69.2 A15.2,15.2 0 1,0 54,38.8 Z" />
-    <path
-        android:fillColor="#1C314E"
-        android:pathData="M54,43.4 A10.6,10.6 0 1,0 54,64.6 A10.6,10.6 0 1,0 54,43.4 Z" />
-    <path
-        android:fillColor="#05070A"
-        android:pathData="M54,47.4 A6.6,6.6 0 1,0 54,60.6 A6.6,6.6 0 1,0 54,47.4 Z" />
-    <path
-        android:fillColor="#D8FFFFFF"
-        android:pathData="M48.0,45.2 A2.7,2.7 0 1,0 48.0,50.6 A2.7,2.7 0 1,0 48.0,45.2 Z" />
-    <path
-        android:fillColor="#5593C5FD"
-        android:pathData="M59.4,58.2 A1.5,1.5 0 1,0 59.4,61.2 A1.5,1.5 0 1,0 59.4,58.2 Z" />
-    <path
-        android:fillColor="#E30613"
-        android:pathData="M78.0,27.0 A3.0,3.0 0 1,0 78.0,33.0 A3.0,3.0 0 1,0 78.0,27.0 Z" />
+    <path android:fillColor="#1A000000" android:pathData="M54,27.2 A27.4,27.4 0 1,0 54,82.0 A27.4,27.4 0 1,0 54,27.2 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M54,27.8 A26.2,26.2 0 1,0 54,80.2 A26.2,26.2 0 1,0 54,27.8 Z" />
+    <path android:fillColor="#CFD7E3" android:pathData="M54,29.4 A24.6,24.6 0 1,0 54,78.6 A24.6,24.6 0 1,0 54,29.4 Z" />
+    <path android:fillColor="#171A21" android:pathData="M54,31.2 A22.8,22.8 0 1,0 54,76.8 A22.8,22.8 0 1,0 54,31.2 Z" />
+    <path android:fillColor="#262C38" android:pathData="M54,35.6 A18.4,18.4 0 1,0 54,72.4 A18.4,18.4 0 1,0 54,35.6 Z" />
+    <path android:fillColor="#0B0D12" android:pathData="M54,38.8 A15.2,15.2 0 1,0 54,69.2 A15.2,15.2 0 1,0 54,38.8 Z" />
+    <path android:fillColor="#1C314E" android:pathData="M54,43.4 A10.6,10.6 0 1,0 54,64.6 A10.6,10.6 0 1,0 54,43.4 Z" />
+    <path android:fillColor="#05070A" android:pathData="M54,47.4 A6.6,6.6 0 1,0 54,60.6 A6.6,6.6 0 1,0 54,47.4 Z" />
+    <path android:fillColor="#D8FFFFFF" android:pathData="M48.0,45.2 A2.7,2.7 0 1,0 48.0,50.6 A2.7,2.7 0 1,0 48.0,45.2 Z" />
+    <path android:fillColor="#5593C5FD" android:pathData="M59.4,58.2 A1.5,1.5 0 1,0 59.4,61.2 A1.5,1.5 0 1,0 59.4,58.2 Z" />
+    <path android:fillColor="#E30613" android:pathData="M78.0,27.0 A3.0,3.0 0 1,0 78.0,33.0 A3.0,3.0 0 1,0 78.0,27.0 Z" />
 </vector>
 """
-
-    mono_xml = """<?xml version="1.0" encoding="utf-8"?>
+    m3e_mono = """<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#FF000000"
-        android:fillType="evenOdd"
+    <path android:fillColor="#FF000000" android:fillType="evenOdd"
         android:pathData="M54,30.5 A23.5,23.5 0 1,0 54,77.5 A23.5,23.5 0 1,0 54,30.5 Z M54,38.5 A15.5,15.5 0 1,0 54,69.5 A15.5,15.5 0 1,0 54,38.5 Z" />
-    <path
-        android:fillColor="#FF000000"
-        android:pathData="M54,44.5 A9.5,9.5 0 1,0 54,63.5 A9.5,9.5 0 1,0 54,44.5 Z" />
-    <path
-        android:fillColor="#FF000000"
-        android:pathData="M76.5,28.1 A3.4,3.4 0 1,0 76.5,34.9 A3.4,3.4 0 1,0 76.5,28.1 Z" />
+    <path android:fillColor="#FF000000" android:pathData="M54,44.5 A9.5,9.5 0 1,0 54,63.5 A9.5,9.5 0 1,0 54,44.5 Z" />
+    <path android:fillColor="#FF000000" android:pathData="M76.5,28.1 A3.4,3.4 0 1,0 76.5,34.9 A3.4,3.4 0 1,0 76.5,28.1 Z" />
 </vector>
 """
 
-    adaptive_xml = """<?xml version="1.0" encoding="utf-8"?>
-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@drawable/onyx_ic_launcher_bg" />
-    <foreground android:drawable="@drawable/onyx_ic_launcher_fg" />
-    <monochrome android:drawable="@drawable/onyx_ic_launcher_mono" />
-</adaptive-icon>
+    # 2. Google Camera (GCam) style — clean white plate, Material camera silhouette, blue glass lens
+    gcam_bg = """<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#FFFFFF" />
+</shape>
+"""
+    gcam_fg = """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#E8EAED" android:pathData="M34,36 L42,36 L45.5,31.5 C46.5,30.2 48,29.5 49.6,29.5 L58.4,29.5 C60,29.5 61.5,30.2 62.5,31.5 L66,36 L74,36 C77.9,36 81,39.1 81,43 L81,71 C81,74.9 77.9,78 74,78 L34,78 C30.1,78 27,74.9 27,71 L27,43 C27,39.1 30.1,36 34,36 Z" />
+    <path android:fillColor="#3C4043" android:pathData="M34,37.5 L42.5,37.5 L46,33 C46.9,31.8 48.3,31 49.8,31 L58.2,31 C59.7,31 61.1,31.8 62,33 L65.5,37.5 L74,37.5 C77.1,37.5 79.5,39.9 79.5,43 L79.5,70.5 C79.5,73.6 77.1,76 74,76 L34,76 C30.9,76 28.5,73.6 28.5,70.5 L28.5,43 C28.5,39.9 30.9,37.5 34,37.5 Z" />
+    <path android:fillColor="#5F6368" android:pathData="M54,41.5 A15.5,15.5 0 1,0 54,72.5 A15.5,15.5 0 1,0 54,41.5 Z" />
+    <path android:fillColor="#202124" android:pathData="M54,44.5 A12.5,12.5 0 1,0 54,69.5 A12.5,12.5 0 1,0 54,44.5 Z" />
+    <path android:fillColor="#4285F4" android:pathData="M54,48.5 A8.5,8.5 0 1,0 54,65.5 A8.5,8.5 0 1,0 54,48.5 Z" />
+    <path android:fillColor="#1A73E8" android:pathData="M54,51.5 A5.5,5.5 0 1,0 54,62.5 A5.5,5.5 0 1,0 54,51.5 Z" />
+    <path android:fillColor="#CCFFFFFF" android:pathData="M50.2,51.2 A2.0,2.0 0 1,0 50.2,55.2 A2.0,2.0 0 1,0 50.2,51.2 Z" />
+    <path android:fillColor="#EA4335" android:pathData="M71.5,42.5 A2.2,2.2 0 1,0 71.5,46.9 A2.2,2.2 0 1,0 71.5,42.5 Z" />
+</vector>
+"""
+    gcam_mono = """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#FF000000" android:fillType="evenOdd"
+        android:pathData="M34,37.5 L42.5,37.5 L46,33 C46.9,31.8 48.3,31 49.8,31 L58.2,31 C59.7,31 61.1,31.8 62,33 L65.5,37.5 L74,37.5 C77.1,37.5 79.5,39.9 79.5,43 L79.5,70.5 C79.5,73.6 77.1,76 74,76 L34,76 C30.9,76 28.5,73.6 28.5,70.5 L28.5,43 C28.5,39.9 30.9,37.5 34,37.5 Z M54,44 A13,13 0 1,0 54,70 A13,13 0 1,0 54,44 Z" />
+    <path android:fillColor="#FF000000" android:pathData="M54,49 A8,8 0 1,0 54,65 A8,8 0 1,0 54,49 Z" />
+</vector>
 """
 
-    (drawable_dir / "onyx_ic_launcher_bg.xml").write_text(bg_xml, encoding="utf-8")
-    (drawable_dir / "onyx_ic_launcher_fg.xml").write_text(fg_xml, encoding="utf-8")
-    (drawable_dir / "onyx_ic_launcher_mono.xml").write_text(mono_xml, encoding="utf-8")
-    (mipmap_v26_dir / "fmm.xml").write_text(adaptive_xml, encoding="utf-8")
+    # 3. Leica Obsidian (Dark Pro) — matte obsidian metallic + silver lens bezel + Leica red dot
+    leica_bg = """<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient android:type="linear" android:angle="315" android:startColor="#1E2026" android:endColor="#0B0C0F" />
+</shape>
+"""
+    leica_fg = """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#B8C0CC" android:pathData="M54,28.5 A25.5,25.5 0 1,0 54,79.5 A25.5,25.5 0 1,0 54,28.5 Z" />
+    <path android:fillColor="#16181E" android:pathData="M54,31.0 A23.0,23.0 0 1,0 54,77.0 A23.0,23.0 0 1,0 54,31.0 Z" />
+    <path android:fillColor="#2B303B" android:pathData="M54,35.5 A18.5,18.5 0 1,0 54,72.5 A18.5,18.5 0 1,0 54,35.5 Z" />
+    <path android:fillColor="#080A0E" android:pathData="M54,39.0 A15.0,15.0 0 1,0 54,69.0 A15.0,15.0 0 1,0 54,39.0 Z" />
+    <path android:fillColor="#1F2E47" android:pathData="M54,44.0 A10.0,10.0 0 1,0 54,64.0 A10.0,10.0 0 1,0 54,44.0 Z" />
+    <path android:fillColor="#030508" android:pathData="M54,48.0 A6.0,6.0 0 1,0 54,60.0 A6.0,6.0 0 1,0 54,48.0 Z" />
+    <path android:fillColor="#CCFFFFFF" android:pathData="M48.5,45.5 A2.5,2.5 0 1,0 48.5,50.5 A2.5,2.5 0 1,0 48.5,45.5 Z" />
+    <path android:fillColor="#E30613" android:pathData="M78.0,26.5 A3.5,3.5 0 1,0 78.0,33.5 A3.5,3.5 0 1,0 78.0,26.5 Z" />
+</vector>
+"""
 
-    m_text = manifest.read_text(encoding="utf-8")
-    if 'android:roundIcon=' not in m_text and 'android:icon="@mipmap/fmm"' in m_text:
+    # 4. Leica Red (Signature) — iconic Leica crimson + minimal white optical rings
+    leica_red_bg = """<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient android:type="linear" android:angle="315" android:startColor="#EB1723" android:endColor="#B8040F" />
+</shape>
+"""
+    leica_red_fg = """<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+        android:pathData="M54,29.5 A24.5,24.5 0 1,0 54,78.5 A24.5,24.5 0 1,0 54,29.5 Z M54,35.5 A18.5,18.5 0 1,0 54,72.5 A18.5,18.5 0 1,0 54,35.5 Z" />
+    <path android:fillColor="#33FFFFFF" android:pathData="M54,39.5 A14.5,14.5 0 1,0 54,68.5 A14.5,14.5 0 1,0 54,39.5 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M54,45.0 A9.0,9.0 0 1,0 54,63.0 A9.0,9.0 0 1,0 54,45.0 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M77.0,27.5 A3.0,3.0 0 1,0 77.0,33.5 A3.0,3.0 0 1,0 77.0,27.5 Z" />
+</vector>
+"""
+
+    # Write drawable layers
+    (drawable_dir / "onyx_ic_launcher_bg.xml").write_text(m3e_bg, encoding="utf-8")
+    (drawable_dir / "onyx_ic_launcher_fg.xml").write_text(m3e_fg, encoding="utf-8")
+    (drawable_dir / "onyx_ic_launcher_mono.xml").write_text(m3e_mono, encoding="utf-8")
+    (drawable_dir / "onyx_ic_gcam_bg.xml").write_text(gcam_bg, encoding="utf-8")
+    (drawable_dir / "onyx_ic_gcam_fg.xml").write_text(gcam_fg, encoding="utf-8")
+    (drawable_dir / "onyx_ic_gcam_mono.xml").write_text(gcam_mono, encoding="utf-8")
+    (drawable_dir / "onyx_ic_leica_bg.xml").write_text(leica_bg, encoding="utf-8")
+    (drawable_dir / "onyx_ic_leica_fg.xml").write_text(leica_fg, encoding="utf-8")
+    (drawable_dir / "onyx_ic_leica_red_bg.xml").write_text(leica_red_bg, encoding="utf-8")
+    (drawable_dir / "onyx_ic_leica_red_fg.xml").write_text(leica_red_fg, encoding="utf-8")
+
+    def _adaptive(bg, fg, mono):
+        return (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+            f'    <background android:drawable="@drawable/{bg}" />\n'
+            f'    <foreground android:drawable="@drawable/{fg}" />\n'
+            f'    <monochrome android:drawable="@drawable/{mono}" />\n'
+            '</adaptive-icon>\n'
+        )
+
+    m3e_adaptive = _adaptive("onyx_ic_launcher_bg", "onyx_ic_launcher_fg", "onyx_ic_launcher_mono")
+    # Override default app icon (<orig_icon_name>.xml) AND create dedicated mipmaps for aliases
+    (mipmap_v26_dir / f"{orig_icon_name}.xml").write_text(m3e_adaptive, encoding="utf-8")
+    (mipmap_v26_dir / "onyx_ic_m3e.xml").write_text(m3e_adaptive, encoding="utf-8")
+    (mipmap_v26_dir / "onyx_ic_gcam.xml").write_text(
+        _adaptive("onyx_ic_gcam_bg", "onyx_ic_gcam_fg", "onyx_ic_gcam_mono"), encoding="utf-8"
+    )
+    (mipmap_v26_dir / "onyx_ic_leica.xml").write_text(
+        _adaptive("onyx_ic_leica_bg", "onyx_ic_leica_fg", "onyx_ic_launcher_mono"), encoding="utf-8"
+    )
+    (mipmap_v26_dir / "onyx_ic_leica_red.xml").write_text(
+        _adaptive("onyx_ic_leica_red_bg", "onyx_ic_leica_red_fg", "onyx_ic_launcher_mono"), encoding="utf-8"
+    )
+
+    # Update AndroidManifest.xml:
+    # 1) Add android:roundIcon="@mipmap/<orig_icon_name>" on <application>
+    if "android:roundIcon=" not in m_text and f'android:icon="@mipmap/{orig_icon_name}"' in m_text:
         m_text = m_text.replace(
-            'android:icon="@mipmap/fmm"',
-            'android:icon="@mipmap/fmm" android:roundIcon="@mipmap/fmm"',
+            f'android:icon="@mipmap/{orig_icon_name}"',
+            f'android:icon="@mipmap/{orig_icon_name}" android:roundIcon="@mipmap/{orig_icon_name}"',
             1,
         )
-        manifest.write_text(m_text, encoding="utf-8")
 
-    return True, "Installed M3E adaptive + monochrome icon (mipmap-anydpi-v26/fmm.xml + roundIcon)"
+    # 2) Move LAUNCHER category from com.android.camera.Camera into switchable <activity-alias> entries
+    if 'android:name="com.android.camera.LauncherM3E"' not in m_text:
+        cam_pat = re.compile(
+            r'(<activity\b[^>]*android:name="com\.android\.camera\.Camera"[^>]*>\s*'
+            r'<intent-filter>\s*'
+            r'<action android:name="android\.intent\.action\.MAIN"/>\s*'
+            r'<category android:name="android\.intent\.category\.DEFAULT"/>\s*)'
+            r'<category android:name="android\.intent\.category\.LAUNCHER"/>\s*',
+            re.DOTALL,
+        )
+        m_text, n_rm = cam_pat.subn(r"\1", m_text, count=1)
+        if n_rm == 1:
+            aliases_xml = """        <activity-alias android:enabled="true" android:exported="true" android:icon="@mipmap/onyx_ic_m3e" android:roundIcon="@mipmap/onyx_ic_m3e" android:name="com.android.camera.LauncherM3E" android:targetActivity="com.android.camera.Camera">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:enabled="false" android:exported="true" android:icon="@mipmap/onyx_ic_gcam" android:roundIcon="@mipmap/onyx_ic_gcam" android:name="com.android.camera.LauncherGCam" android:targetActivity="com.android.camera.Camera">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:enabled="false" android:exported="true" android:icon="@mipmap/onyx_ic_leica" android:roundIcon="@mipmap/onyx_ic_leica" android:name="com.android.camera.LauncherLeica" android:targetActivity="com.android.camera.Camera">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:enabled="false" android:exported="true" android:icon="@mipmap/onyx_ic_leica_red" android:roundIcon="@mipmap/onyx_ic_leica_red" android:name="com.android.camera.LauncherLeicaRed" android:targetActivity="com.android.camera.Camera">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:enabled="false" android:exported="true" android:icon="@mipmap/onyx_ic_stock" android:roundIcon="@mipmap/onyx_ic_stock" android:name="com.android.camera.LauncherStock" android:targetActivity="com.android.camera.Camera">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+    </application>"""
+            m_text = m_text.replace("</application>", aliases_xml, 1)
+
+    manifest.write_text(m_text, encoding="utf-8")
+    return True, f"Installed M3E default + 5 custom launcher icon aliases (mipmap-anydpi-v26/{orig_icon_name}.xml + roundIcon)"
 
 
 def patch_compat_pro_2x_isz_pill(ws: SmaliWorkspace):
@@ -4136,7 +4817,13 @@ def patch_watermark_live_preview_button(ws: SmaliWorkspace):
     gate_patched = False
     for cand in ws.find_files_containing('"wmManager"'):
         t = ws.read(cand)
-        if '"preview"' not in t or "Lcom/xiaomi/cam/watermark/a;" not in t:
+        if "Lcom/xiaomi/cam/watermark/a;" not in t:
+            continue
+        if "Lcom/onyx/port/WatermarkPreviewOverlay;->isEnabled()Z" in t:
+            gate_patched = True
+            notes.append(f"gate=already_patched({cand.relative_to(ws.root)})")
+            break
+        if '"preview"' not in t:
             continue
         m_gate = re.search(
             r"(\.method public static (?:final )?[A-Za-z0-9_]+\(L[^;]+;\)Z\n(?:(?!\.end method).)*?\"wmManager\"(?:(?!\.end method).)*?invoke-virtual \{p0\}, (L[^;]+;->[A-Za-z0-9_]+\(\)Lcom/xiaomi/cam/watermark/a;)\n\n    move-result-object p0\n\n    if-eqz p0, :cond_\d+\n\n)((?:(?!\.end method).)*?\"preview\"(?:(?!\.end method).)*?)(\n\.end method)",
@@ -4484,6 +5171,257 @@ def patch_watermark_live_preview_button(ws: SmaliWorkspace):
     return True, ", ".join(notes)
 
 
+def patch_compat_unlock_video_filter_4k60(ws: SmaliWorkspace):
+    """Unlock 4K 60fps when Video Filter is enabled (bypass AllScenesDolby j2() cap & 1080p30 fallback)."""
+    notes = []
+
+    # 1. ComponentConfigVideoQuality (s2/h0.smali): unlock 0x800 (4K) / 0x3c (60fps) for video filter
+    q_hits = ws.find_files_containing('"ComponentConfigVideoQuality"', "0x61e")
+    if not q_hits:
+        return False, "ComponentConfigVideoQuality smali not found"
+    q_file = q_hits[0]
+    q_txt = ws.read(q_file)
+
+    q_pat = re.compile(
+        r"(const/16 v\d+, 0x600\s+iput v\d+, v\d+, L[^;]+;->\w+:I\s+"
+        r"const/16 v\d+, 0x61e\s+iput v\d+, v\d+, L[^;]+;->\w+:I\s+)"
+        r"(invoke-static \{v\d+\}, (L[^;]+;->\w+\(L[^;]+;\)Z)\s+move-result (v\d+))"
+        r"(\s+if-eqz \4, :cond_\w+\s+const/16 v\d+, 0x800)"
+    )
+    qm = q_pat.search(q_txt)
+    if not qm:
+        return False, f"VideoFilter 1080p30->4K60 gate not found in {q_file.relative_to(ws.root)}"
+    j2_sig = qm.group(3)
+    res_reg = qm.group(4)
+    q_new = q_txt[: qm.start(2)] + f"const/4 {res_reg}, 0x1" + q_txt[qm.end(2) :]
+    ws.write(q_file, q_new)
+    notes.append(f"quality={q_file.relative_to(ws.root)}({j2_sig}->1)")
+
+    # 2. ConfigChangeImpl (t6/W.smali / r6/X.smali): prevent switching quality/FPS from clearing video filter (R1(0))
+    cfg_hits = ws.find_files_containing('"video_filter_mutex"', j2_sig)
+    cfg_patched = 0
+    for cf in cfg_hits:
+        ctxt = ws.read(cf)
+        cpat = re.compile(
+            r"(const/16 v\d+, 0xe3[\s\S]{0,260}?)"
+            r"(invoke-static \{v\d+\}, " + re.escape(j2_sig) + r"\s+move-result (v\d+))"
+            r"(\s+if-nez \3, :cond_\w+\s+const(?:/16|/4)? v\d+, 0x0\s+invoke-static(?:/range)? \{[^}]+\}, Lcom/android/camera/data/data/\w+;->\w+\(I\)V)"
+        )
+        cm = cpat.search(ctxt)
+        if cm:
+            creg = cm.group(3)
+            cnew = ctxt[: cm.start(2)] + f"const/4 {creg}, 0x1" + ctxt[cm.end(2) :]
+            ws.write(cf, cnew)
+            cfg_patched += 1
+            notes.append(f"cfg={cf.relative_to(ws.root)}")
+    if cfg_patched == 0:
+        return False, f"ConfigChangeImpl video filter reset gate not found for {j2_sig}"
+
+    # 3. OpMode selectors (xp/a.smali / mp/a.smali & z3/e.smali / y3/e.smali): keep 0x8019 at 60fps when Video Filter is ON
+    op_hits = ws.find_files_containing(j2_sig, "0x8019")
+    op_patched = 0
+    for of in op_hits:
+        otxt = ws.read(of)
+        opat = re.compile(
+            r"(invoke-static \{v\d+\}, " + re.escape(j2_sig) + r"\s+move-result (v\d+))"
+            r"(\s+if-eqz \2, :cond_\w+[\s\S]{0,140}?Lcom/android/camera/data/data/\w+;->\w+\(I\)Z)"
+        )
+        om = opat.search(otxt)
+        if om:
+            oreg = om.group(2)
+            onew = otxt[: om.start(1)] + f"const/4 {oreg}, 0x1" + otxt[om.end(1) :]
+            ws.write(of, onew)
+            op_patched += 1
+            notes.append(f"opmode={of.relative_to(ws.root)}")
+    if op_patched == 0:
+        return False, f"OpMode 60fps video filter selector gate not found for {j2_sig}"
+
+    return True, "Unlocked 4K60 Video Filter: " + ", ".join(notes)
+
+
+def patch_compat_video_filter_realtime_switch(ws: SmaliWorkspace):
+    """Keep Video mode on OpMode 0x8019 even when filter=0 (Leica STD) and bypass session reset on 0<->filter switch."""
+    notes = []
+
+    # 1. Keep OpMode 0x8019 in normal EIS / 60fps EIS video paths (instead of 0x8004 / 0x801c)
+    #    so switching Leica STD (0) <-> Leica filter never changes OpMode or restarts camera session.
+    op_files = ws.find_files_containing('"pure eis"', "0x8019")
+    op_hits = 0
+    for f in op_files:
+        txt = ws.read(f)
+        orig = txt
+        # Replace pure eis 0x8004 -> 0x8019 (either const vX, 0x8004 or const/high16 / register)
+        txt = re.sub(
+            r'("pure eis"[\s\S]{0,140}?Lcom/android/camera/log/Log;->[id]\([^)]+\)V\s+)const (v\d+), 0x8004',
+            r'\1const \2, 0x8019',
+            txt,
+        )
+        txt = re.sub(
+            r'("getRecordModuleOpMode: pure eis"[\s\S]{0,140}?Lcom/android/camera/log/Log;->[id]\([^)]+\)V\s+)const (v\d+), 0x8004',
+            r'\1const \2, 0x8019',
+            txt,
+        )
+        # Replace HSR60 0x801c -> 0x8019
+        txt = re.sub(
+            r'("HSR60"[\s\S]{0,140}?Lcom/android/camera/log/Log;->[id]\([^)]+\)V\s+)const (v\d+), 0x801c',
+            r'\1const \2, 0x8019',
+            txt,
+        )
+        if txt != orig:
+            ws.write(f, txt)
+            op_hits += 1
+            notes.append(f"opmode={f.relative_to(ws.root)}")
+    if op_hits == 0 and not ws.find_files_containing('"pure eis"', "0x8019"):
+        return False, "No video OpMode files found"
+
+    # 2. Bypass setMasterFilter session restart (bo(IZ)) for 0 <-> filter transitions (keep only 0xc8/200)
+    cfg_hits = ws.find_files_containing('"setMasterFilter:"')
+    cfg_patched = 0
+    for cf in cfg_hits:
+        ctxt = ws.read(cf)
+        if "goto :cond_16" in ctxt and '"setMasterFilter:"' in ctxt:
+            cfg_patched += 1
+            notes.append(f"realtime={cf.relative_to(ws.root)}(already)")
+            continue
+        pat = re.compile(
+            r'(if-ne v\d+, v\d+, (:cond_\w+)\s+const/16 v\d+, 0xc8\s+if-eq v\d+, v\d+, \2\s+)'
+            r'(?:if-eqz v\d+, :cond_\w+\s+if-eqz v\d+, :cond_\w+\s+)?'
+            r'(invoke-virtual \{p0, v\d+, v\d+\}, L[^;]+;->\w+\(IZ\)V)'
+        )
+        m = pat.search(ctxt)
+        if m:
+            skip_lbl = m.group(2)
+            cnew = ctxt[: m.start(3)] + f"goto {skip_lbl}\n\n    " + ctxt[m.start(3) :]
+            ws.write(cf, cnew)
+            cfg_patched += 1
+            notes.append(f"realtime={cf.relative_to(ws.root)}")
+    if cfg_patched == 0:
+        notes.append("realtime=skipped_pattern")
+
+    return True, "Realtime Leica STD<->filter video switch: " + ", ".join(notes)
+
+
+def patch_compat_unlock_120hz_refresh_rate(ws: SmaliWorkspace):
+    """Unlock 120Hz display refresh rate in MiuiCamera (Surface.setFrameRate + Window LayoutParams override)."""
+    notes = []
+
+    # 1. Surface.setFrameRate(60.0f -> 120.0f) in bridge helper
+    sf_hits = ws.find_files_containing("Landroid/view/Surface;->setFrameRate(FII)V")
+    for sf in sf_hits:
+        stxt = ws.read(sf)
+        if "0x42700000" in stxt:
+            stxt = stxt.replace("0x42700000", "0x42f00000")
+            ws.write(sf, stxt)
+            notes.append(f"surface={sf.relative_to(ws.root)}(120f)")
+        elif "0x42f00000" in stxt:
+            notes.append(f"surface={sf.relative_to(ws.root)}(already)")
+
+    # 2. Hook Camera.onWindowFocusChanged(Z)V and Camera.onResume (yt()) -> OnyxPortHelper.unlockHighRefreshRate(this)
+    cam_files = ws.find_files_containing("Lcom/android/camera/Camera;", "onWindowFocusChanged: hasFocus=")
+    if not cam_files:
+        return False, "Camera.smali not found"
+    cam_f = cam_files[0]
+    ctxt = ws.read(cam_f)
+    orig = ctxt
+    if "OnyxPortHelper;->unlockHighRefreshRate" not in ctxt:
+        ctxt = ctxt.replace(
+            "    invoke-super {p0, p1}, Landroid/app/Activity;->onWindowFocusChanged(Z)V\n",
+            "    invoke-super {p0, p1}, Landroid/app/Activity;->onWindowFocusChanged(Z)V\n\n"
+            "    if-eqz p1, :cond_onyx_hr\n\n"
+            "    invoke-static {p0}, Lcom/onyx/port/OnyxPortHelper;->unlockHighRefreshRate(Landroid/app/Activity;)V\n\n"
+            "    :cond_onyx_hr\n",
+            1,
+        )
+        ctxt = ctxt.replace(
+            '    const-string v4, "onResume start"\n\n'
+            '    invoke-static {v1, v4, v3}, Lcom/android/camera/log/Log;->d(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)V\n',
+            '    const-string v4, "onResume start"\n\n'
+            '    invoke-static {v1, v4, v3}, Lcom/android/camera/log/Log;->d(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)V\n\n'
+            '    invoke-static {p0}, Lcom/onyx/port/OnyxPortHelper;->unlockHighRefreshRate(Landroid/app/Activity;)V\n',
+            1,
+        )
+        if ctxt != orig:
+            ws.write(cam_f, ctxt)
+            notes.append(f"window={cam_f.relative_to(ws.root)}")
+        else:
+            return False, "Failed to inject unlockHighRefreshRate in Camera.smali"
+    else:
+        notes.append(f"window={cam_f.relative_to(ws.root)}(already)")
+
+    return True, "Unlocked 120Hz refresh rate: " + ", ".join(notes)
+
+
+def patch_compat_fix_settings_50mp_label(ws: SmaliWorkspace):
+    """Replace hardcoded Venice 200MP string resource (module_name_pixel_xxxm) with actual 50MP resource in Settings & PixelModuleEntry."""
+    res_200m = ws.r_string.get("module_name_pixel_xxxm") or "0x7f140baf"
+    res_50m = "0x7f14035d"  # string/g14 = "50MP" across all locales in Mi18 6.8
+    target_rel_prefixes = (
+        "com/android/camera/fragment/settings/",
+        "com/android/camera/features/mode/pixel/PixelModuleEntry.smali",
+    )
+    patched = 0
+    for f in ws.find_files_containing(res_200m):
+        rel = str(f.relative_to(ws.root)).replace("\\", "/")
+        if not any(p in rel for p in target_rel_prefixes):
+            continue
+        txt = ws.read(f)
+        new_txt = txt.replace(res_200m, res_50m)
+        if new_txt != txt:
+            ws.write(f, new_txt)
+            patched += 1
+    for f in ws.find_files_containing("module_name_pixel_xxxm:I"):
+        rel = str(f.relative_to(ws.root)).replace("\\", "/")
+        if "PixelModuleEntry.smali" not in rel:
+            continue
+        txt = ws.read(f)
+        new_txt = re.sub(
+            r"sget (v\d+), L[^;]+;->module_name_pixel_xxxm:I",
+            rf"const \1, {res_50m}",
+            txt,
+        )
+        if new_txt != txt:
+            ws.write(f, new_txt)
+            patched += 1
+    return True, f"Replaced 200MP ({res_200m}) -> 50MP ({res_50m}) in {patched} Settings/Pixel files"
+
+
+def patch_compat_disable_super_macro(ws: SmaliWorkspace):
+    """Disable Super Macro / Tele Macro mode because Onyx has no macro lens."""
+    notes = []
+    targets = [
+        ("isSupportMacroMode", ws.common_obf),
+        ("supportTeleMacroCamera", ws.wrapper_cls),
+    ]
+    for key, default_cls in targets:
+        entries = ws.jacoco_map.get(key) or set()
+        for owner_tag, msig in sorted(entries):
+            cls_desc = ws.common_obf if owner_tag == "C" else ws.wrapper_cls
+            if not cls_desc:
+                cls_desc = default_cls
+            f = ws.class_to_path.get(cls_desc) if hasattr(ws, "class_to_path") else None
+            if not f:
+                hits = ws.find_files_containing(f".class ", cls_desc)
+                f = hits[0] if hits else None
+            if not f:
+                continue
+            txt = ws.read(f)
+            pat = re.compile(
+                r"(\.method[^\n]* " + re.escape(msig) + r"\n)([\s\S]*?)(\.end method)"
+            )
+            m = pat.search(txt)
+            if not m:
+                continue
+            new_body = "    .locals 0\n\n    const/4 p0, 0x0\n\n    return p0\n"
+            if m.group(2) != new_body:
+                ws.write(f, txt[: m.start(2)] + new_body + txt[m.end(2) :])
+                notes.append(f"{key}={f.name}:{msig}->0")
+            else:
+                notes.append(f"{key}={f.name}:{msig}(already)")
+    if not notes:
+        return False, "No macro feature methods found in jacoco_map"
+    return True, "Disabled Super Macro: " + ", ".join(notes)
+
+
 # ---------------------------------------------------------------------------
 # Main runner
 # ---------------------------------------------------------------------------
@@ -4512,7 +5450,14 @@ PATCH_FUNCS = {
     "compat_unlock_dual_video_4k60": patch_compat_unlock_dual_video_4k60,
     "compat_fix_fastshot_camera_id": patch_compat_fix_fastshot_camera_id,
     "compat_fix_leica_essential_lut": patch_compat_fix_leica_essential_lut,
+    "compat_fix_leica_style_cvtype": patch_compat_fix_leica_style_cvtype,
     "compat_fix_portrait_style_npe": patch_compat_fix_portrait_style_npe,
+    "compat_unlock_leica_custom_filters": patch_compat_unlock_leica_custom_filters,
+    "compat_unlock_video_filter_4k60": patch_compat_unlock_video_filter_4k60,
+    "compat_video_filter_realtime_switch": patch_compat_video_filter_realtime_switch,
+    "compat_unlock_120hz_refresh_rate": patch_compat_unlock_120hz_refresh_rate,
+    "compat_fix_settings_50mp_label": patch_compat_fix_settings_50mp_label,
+    "compat_disable_super_macro": patch_compat_disable_super_macro,
     "leitz_force_lcc_theme": patch_leitz_force_lcc_theme,
     "leica_cloud_filter_device": patch_leica_cloud_filter_device,
     "leica_cloud_filter_custom_json": patch_leica_cloud_filter_custom_json,

@@ -27,7 +27,14 @@
     "compat_unlock_dual_video_4k60": true,
     "compat_fix_fastshot_camera_id": true,
     "compat_fix_leica_essential_lut": true,
-    "compat_fix_portrait_style_npe": true
+    "compat_fix_leica_style_cvtype": true,
+    "compat_fix_portrait_style_npe": true,
+    "compat_unlock_leica_custom_filters": true,
+    "compat_unlock_video_filter_4k60": true,
+    "compat_video_filter_realtime_switch": true,
+    "compat_unlock_120hz_refresh_rate": true,
+    "compat_fix_settings_50mp_label": true,
+    "compat_disable_super_macro": true
   },
   "leica_leitzphone_patches": {
     "leitz_force_lcc_theme": true,
@@ -50,7 +57,7 @@
       "value": [
         16
       ],
-      "desc": "Switch camera UI theme from standard (0x11) to Leica CV theme (0x10)"
+      "desc": "Switch camera UI theme to Leica CV theme (0x10); 0x19 is gated directly in filter catalog via compat_unlock_leica_custom_filters to avoid FragmentMainTopBar NPE"
     },
     "support_cv_type": {
       "enabled": true,

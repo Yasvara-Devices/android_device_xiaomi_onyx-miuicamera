@@ -75,7 +75,7 @@ def _find_apktool_jar(port_root: Path) -> Path:
     candidates.extend([
         port_root / "tools" / "apktool.jar",
         port_root / "apktool.jar",
-        Path("/home/ireddragonicy/Data/projects/onyx/nezha-camera-port/tools/apktool.jar"),
+        Path("/home/ireddragonicy/Data/projects/onyx/miui-camera-port/tools/apktool.jar"),
         Path("/home/ireddragonicy/Data/projects/onyx/miuicamera_patchwork/apktool.jar"),
         Path("/usr/share/java/apktool.jar"),
         Path("/usr/share/apktool/apktool.jar"),
@@ -121,6 +121,7 @@ def build_symbol_map(syms: dict) -> list[tuple[str, str]]:
         ("__SYM_KEY__", syms["pref_key_field"]),
         ("__SYM_PERSISTENT__", syms["pref_persistent_field"]),
         ("__SYM_ONCLICK__", syms["pref_onclick_field"]),
+        ("__SYM_ICON__", syms.get("pref_icon_field", "l")),
         ("__SYM_ADD_PREF__", syms["pg_add_pref"]),
         ("__SYM_FIND_PREF__", syms["pg_find_pref"]),
         # Watermark brand/manager obfuscated members

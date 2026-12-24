@@ -36,3 +36,11 @@ PRODUCT_SOONG_NAMESPACES += \
 # Sysconfig
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/configs/miuicamera-hiddenapi-package-allowlist.xml:$(TARGET_COPY_OUT_SYSTEM)/etc/sysconfig/miuicamera-hiddenapi-package-allowlist.xml
+
+# Video stabilization (MISv3/MISv2) & Mi18 Leica Filter pipeline overrides
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/configs/misoverridesettings_onyx_port.txt:$(TARGET_COPY_OUT_ODM)/etc/camera/misoverridesettings_onyx_port.txt \
+    $(LOCAL_PATH)/configs/satsnapshot_onyx_port.json:$(TARGET_COPY_OUT_ODM)/etc/camera/xiaomi/satsnapshot_onyx_port.json \
+    $(LOCAL_PATH)/configs/dualbokehsnapshot_onyx_port.json:$(TARGET_COPY_OUT_ODM)/etc/camera/xiaomi/dualbokehsnapshot_onyx_port.json \
+    $(LOCAL_PATH)/configs/manualrawsnapshot_onyx_port.json:$(TARGET_COPY_OUT_ODM)/etc/camera/xiaomi/manualrawsnapshot_onyx_port.json \
+    $(LOCAL_PATH)/configs/init.onyx_miuicamera.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.onyx_miuicamera.rc

@@ -1,0 +1,41 @@
+on post-fs
+    # Override stock HyperOS misoverridesettings.txt with Mi18-tuned MISv3/MISv2
+    # stabilization settings (DIS enabled, extra frame delay, APOIS gyro gain,
+    # exposure-gated OIS centering) without touching vendor/xiaomi/onyx.
+    mount none /odm/etc/camera/misoverridesettings_onyx_port.txt /odm/etc/camera/misoverridesettings.txt bind
+
+    # Wire Mi18 (venice) ported processing plugins (TIE, EDOF, SuperMoon, SDSR,
+    # MialgoOptics, PortraitRelux, LeicaFilter, WatermarkV2) into SAT Photo &
+    # Portrait snapshot pipelines without touching vendor/xiaomi/onyx.
+    mount none /odm/etc/camera/xiaomi/satsnapshot_onyx_port.json /odm/etc/camera/xiaomi/satsnapshot.json bind
+    mount none /odm/etc/camera/xiaomi/dualbokehsnapshot_onyx_port.json /odm/etc/camera/xiaomi/dualbokehsnapshot.json bind
+    mount none /odm/etc/camera/xiaomi/frontbokehsnapshot_onyx_port.json /odm/etc/camera/xiaomi/frontbokehsnapshot.json bind
+    mount none /odm/etc/camera/aisp_onyx_port.json /odm/etc/camera/aisp.json bind
+    mount none /odm/etc/camera/smartae_Arbitrator_onyx_port.json /odm/etc/camera/smartae_Arbitrator.json bind
+    mount none /odm/etc/camera/smartae_Aggregation_onyx_port.json /odm/etc/camera/smartae_Aggregation.json bind
+    mount none /odm/etc/camera/xiaomismartaeconfig_onyx_port.json /odm/etc/camera/xiaomismartaeconfig.json bind
+    mount none /odm/etc/camera/xiaomi/overridesettings_onyx_port.json /odm/etc/camera/xiaomi/overridesettings.json bind
+    mount none /odm/etc/camera/xiaomi/manualrawsnapshot_onyx_port.json /odm/etc/camera/xiaomi/manualrawsnapshot.json bind
+
+on post-fs-data
+    # Writable Adreno OpenCL/algo cache directory for Civi 5 Pro (luming) EDOF
+    mkdir /data/vendor/camera/edof_cache 0775 camera camera
+
+    # Writable Adreno OpenCL binary cache for Civi 5 Pro (luming) SuperMoon objdet
+    copy /odm/etc/camera/binary_cache /data/vendor/camera/supermoon_binary_cache
+    chown cameraserver camera /data/vendor/camera/supermoon_binary_cache
+    chmod 0664 /data/vendor/camera/supermoon_binary_cache
+    restorecon /data/vendor/camera/supermoon_binary_cache
+    mount none /data/vendor/camera/supermoon_binary_cache /odm/etc/camera/binary_cache bind
+
+on property:persist.vendor.camera.supermoon.isEnable=""
+    setprop persist.vendor.camera.supermoon.isEnable 1
+
+on property:persist.vendor.tie.enable=""
+    setprop persist.vendor.tie.enable 1
+
+on property:persist.vendor.camera.algoengine.mxdebanding.enable=""
+    setprop persist.vendor.camera.algoengine.mxdebanding.enable 1
+
+on property:persist.vendor.dng.pgtm.enable=""
+    setprop persist.vendor.dng.pgtm.enable 1
